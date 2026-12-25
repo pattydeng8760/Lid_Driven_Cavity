@@ -5,63 +5,215 @@ from .operators import balance, gradient, matrix, momentum
 
 
 def average(a, axis):
+    """
+    Interpolate adjacent cell values to interior faces.
+
+    Parameters:
+    -----------
+    a : ndarray
+        shape (nx, ny)
+    axis : int
+        0 along x or 1 along y
+
+    Returns:
+    --------
+    ndarray, shape (nx-1, ny) for x or (nx, ny-1) for y.
+    """
     return (a[:-1]+a[1:])/2 if axis == 0 else (a[:,:-1]+a[:,1:])/2
 
 
-def correct(m, f, d, alpha, device="cpu"):
-    """Use identical pressure mobilities in continuity and face updates."""
+def correct(m, f, d, alpha, device="cpu", mobility=None):
+    """
+    Enforce cell continuity using the momentum-interpolated face fluxes.
+
+    Parameters:
+    -----------
+    m : Mesh
+        unit square with (nx, ny) cells
+    f : Fields
+        cell u, v, p (nx, ny) and oriented face fluxes (nx+1, ny), (nx, ny+1)
+    d : ndarray (nx
+        ny), relaxed predictor mobility
+    alpha : float
+        pressure relaxation
+    device : str
+        cpu, gpu or multigrid
+    mobility : optional ndarray (nx
+        ny), velocity correction coefficient
+
+    Returns:
+    --------
+    Scalar maximum predicted flux imbalance per volume. Updates u, v, p and face flows in place.
+    """
     gx, gy = gradient(f.p,m)
-    x = average(d,0)*m.dy/m.dx
-    y = average(d,1)*m.dx/m.dy
+    mobility = d if mobility is None else mobility
+    # Scale interpolated mobility by face area over center distance.
+    x = average(mobility,0)*m.dy/m.dx
+    y = average(mobility,1)*m.dx/m.dy
     fx, fy = f.fx[1:-1], f.fy[:,1:-1]
+    # Reconstruct interior normal fluxes while preserving impermeable walls.
     fx[:] = average(f.u+d*gx,0)*m.dy - x*np.diff(f.p,axis=0)
     fy[:] = average(f.v+d*gy,1)*m.dx - y*np.diff(f.p,axis=1)
+    # Use the negative predicted outflow as the pressure source.
     a = matrix(x,y)
     rhs = -balance(f.fx,f.fy).ravel()
     dp = np.zeros_like(f.p)
-    dp.ravel()[1:] = linear.pressure(a, rhs, device)
+    # Keep the first pressure increment fixed at zero for every backend.
+    if device == "multigrid":
+        from .multigrid import solve_pressure
+        dp.ravel()[1:] = solve_pressure(a,rhs,m.shape)
+    else:
+        dp.ravel()[1:] = linear.pressure(a, rhs, device)
+    # Correct shared face fluxes before updating cell velocities.
     fx -= x*np.diff(dp,axis=0)
     fy -= y*np.diff(dp,axis=1)
+    # Apply the full velocity correction and relax the pressure increment.
     px, py = gradient(dp,m)
-    f.u -= d*px
-    f.v -= d*py
-    f.p += alpha*dp
+    f.u -= mobility*px
+    f.v -= mobility*py
+    f.p += alpha*dp  # Relaxed pressure update
     return abs(rhs).max()/m.volume
 
 
-def equations(m,f,mu,lid):
-    a, source = momentum(m,f,mu,lid)
+def equations(m,f,mu,lid,scheme):
+    """
+    Include the integrated pressure force in both momentum sources.
+
+    Parameters:
+    -----------
+    m : Mesh
+        unit square with (nx, ny) cells
+    f : Fields
+        cell u, v, p (nx, ny) and oriented face fluxes (nx+1, ny), (nx, ny+1)
+    mu : float
+        dynamic viscosity for unit density
+    lid : float
+        upper wall speed in the positive x direction
+    scheme : str
+        convection discretization
+
+    Returns:
+    --------
+    Sparse operator (N, N) and source (N, 2) ordered by u and v, N = nx*ny.
+    """
+    a, source = momentum(m,f,mu,lid,scheme)
     gx, gy = gradient(f.p,m)
     return a, np.column_stack(((source-m.volume*gx).ravel(),(-m.volume*gy).ravel()))
 
 
 def solve(m,f,re,lid,settings,record,compute=None):
+    """
+    Select the linear solvers and manage the CPU worker lifetime.
+
+    Parameters:
+    -----------
+    m : Mesh
+        unit square with (nx, ny) cells
+    f : Fields
+        cell u, v, p (nx, ny) and oriented face fluxes (nx+1, ny), (nx, ny+1)
+    re : float
+        Reynolds number based on cavity width and lid speed
+    lid : float
+        upper wall speed in the positive x direction
+    settings : dict
+        numerical schemes, relaxation and stopping criteria
+    record : callable
+        accepts the sweep number and four scalar residuals
+    compute : optional dict
+        device, momentum, pressure and cores
+
+    Returns:
+    --------
+    bool, True on convergence and False at the iteration limit. Updates f in place.
+    """
+    # Read solver choices and validate compatible backends.
     compute = compute or {}
-    with linear.workers(compute) as pool:
-        return iterations(m,f,re,lid,settings,record,pool,compute.get("device","cpu"))
+    device = compute.get("device","cpu")
+    cores = compute.get("cores",1)
+    method = compute.get("momentum","lu")
+    if method not in ("lu","bicgstab") or type(cores) is not int or cores < 1:
+        raise ValueError("Check momentum solver and positive worker count")
+    pressure = compute.get("pressure","direct")
+    if pressure not in ("direct","multigrid") or (device=="gpu" and pressure=="multigrid"):
+        raise ValueError("Multigrid requires CPU")
+    # Reuse the LU worker pool across all SIMPLE sweeps.
+    with linear.workers(dict(device=device,cores=cores if method=="lu" else 1)) as pool:
+        return iterations(m,f,re,lid,settings,record,pool,pressure if pressure=="multigrid" else device, cores if method=="bicgstab" else 0)
 
 
-def iterations(m,f,re,lid,settings,record,pool,device):
+def iterations(m,f,re,lid,settings,record,pool,device,threads):
+    """
+    Iterate the steady SIMPLE or SIMPLEC equations to the residual tolerance.
+
+    Parameters:
+    -----------
+    m : Mesh
+        unit square with (nx, ny) cells
+    f : Fields
+        cell u, v, p (nx, ny) and oriented face fluxes (nx+1, ny), (nx, ny+1)
+    re : float
+        Reynolds number based on cavity width and lid speed
+    lid : float
+        upper wall speed in the positive x direction
+    settings : dict
+        numerical schemes, relaxation and stopping criteria
+    record : callable
+        accepts the sweep number and four scalar residuals
+    pool : ThreadPoolExecutor or None
+        two LU workers or a shared factorization
+    device : str
+        cpu, gpu or multigrid pressure path
+    threads : int
+        OpenMP thread count or zero for LU
+
+    Returns:
+    --------
+    bool, True on convergence and False at the iteration limit. Updates f in place.
+    """
+    scheme = settings.get("convection","upwind")
+    coupling = settings.get("coupling","simple")
+    if coupling not in ("simple","simplec"):
+        raise ValueError("Choose simple or simplec")
     alpha = settings['velocity_relaxation']
     beta = settings['pressure_relaxation']
     tol = settings['tolerance']
     if not (re > 0 and lid > 0 and 0 < alpha <= 1 and 0 < beta <= 1 and tol > 0):
         raise ValueError("Check Re, lid speed, relaxation and tolerance")
-    mu = lid/re
-    a,b = equations(m,f,mu,lid)
+    # Set viscosity from the unit cavity width and density.
+    mu = lid/re  # L = rho = 1
+    a,b = equations(m,f,mu,lid,scheme)
     for step in range(1,settings['max_iterations']+1):
+        # Relax the momentum diagonal and preserve the fixed point in the source.
         extra = (1/alpha-1)*a.diagonal()
-        old = np.column_stack((f.u.ravel(),f.v.ravel()))
-        predictor = linear.predictor(a+diags(extra), b+extra[:,None]*old, pool)
+        old = np.column_stack((f.u.ravel(),f.v.ravel()))  # One row per cell
+        relaxed = a+diags(extra)
+        rhs = b+extra[:,None]*old
+        # Predict both components with the same relaxed operator.
+        if threads:
+            predictor = linear.stencil_predictor(relaxed,rhs,old,m.ny,threads)
+        else:
+            predictor = linear.predictor(relaxed,rhs,pool)
         f.u[:], f.v[:] = predictor.T.reshape(2,*m.shape)
-        defect = correct(m,f,alpha*m.volume/a.diagonal().reshape(m.shape),beta,device)
-        a,b = equations(m,f,mu,lid)
+        # Compute the cell response to the pressure gradient.
+        d = alpha*m.volume/a.diagonal().reshape(m.shape)
+        mobility = d
+        if coupling == "simplec":
+            # Approximate neighboring velocity increments by the local increment.
+            denominator = np.asarray(relaxed.sum(axis=1)).reshape(m.shape)
+            if alpha == 1 or np.any(denominator <= 0):
+                raise ValueError("SIMPLEC needs positive row sums and velocity relaxation below one")
+            mobility = m.volume/denominator
+        # Reassemble the physical equations with the corrected advecting fluxes.
+        defect = correct(m,f,d,beta,device,mobility)
+        a,b = equations(m,f,mu,lid,scheme)
         velocity = np.column_stack((f.u.ravel(),f.v.ravel()))
+        # Normalize the largest integrated defects by the cell volume and lid scales.
         residual = abs(a@velocity-b).max(axis=0)/(m.volume*lid**2)
         metrics = [*residual,defect/lid,abs(balance(f.fx,f.fy)).max()/m.volume/lid]
         if not np.isfinite(metrics).all():
             raise FloatingPointError(step)
+        # Check all four residuals after recording this sweep.
         record(step,*metrics)
         if max(metrics) < tol:
-            return
-    raise RuntimeError("SIMPLE iteration limit")
+            return True
+    return False
