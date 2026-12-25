@@ -1,6 +1,6 @@
 import numpy as np
 from scipy.sparse import diags
-from scipy.sparse.linalg import splu
+from . import linear
 from .operators import balance, gradient, matrix, momentum
 
 
@@ -8,7 +8,7 @@ def average(a, axis):
     return (a[:-1]+a[1:])/2 if axis == 0 else (a[:,:-1]+a[:,1:])/2
 
 
-def correct(m, f, d, alpha):
+def correct(m, f, d, alpha, device="cpu"):
     """Use identical pressure mobilities in continuity and face updates."""
     gx, gy = gradient(f.p,m)
     x = average(d,0)*m.dy/m.dx
@@ -19,7 +19,7 @@ def correct(m, f, d, alpha):
     a = matrix(x,y)
     rhs = -balance(f.fx,f.fy).ravel()
     dp = np.zeros_like(f.p)
-    dp.ravel()[1:] = splu(a[1:,1:].tocsc()).solve(rhs[1:])
+    dp.ravel()[1:] = linear.pressure(a, rhs, device)
     fx -= x*np.diff(dp,axis=0)
     fy -= y*np.diff(dp,axis=1)
     px, py = gradient(dp,m)
@@ -35,7 +35,13 @@ def equations(m,f,mu,lid):
     return a, np.column_stack(((source-m.volume*gx).ravel(),(-m.volume*gy).ravel()))
 
 
-def solve(m,f,re,lid,settings,record):
+def solve(m,f,re,lid,settings,record,compute=None):
+    compute = compute or {}
+    with linear.workers(compute) as pool:
+        return iterations(m,f,re,lid,settings,record,pool,compute.get("device","cpu"))
+
+
+def iterations(m,f,re,lid,settings,record,pool,device):
     alpha = settings['velocity_relaxation']
     beta = settings['pressure_relaxation']
     tol = settings['tolerance']
@@ -46,9 +52,9 @@ def solve(m,f,re,lid,settings,record):
     for step in range(1,settings['max_iterations']+1):
         extra = (1/alpha-1)*a.diagonal()
         old = np.column_stack((f.u.ravel(),f.v.ravel()))
-        predictor = splu((a+diags(extra)).tocsc()).solve(b+extra[:,None]*old)
+        predictor = linear.predictor(a+diags(extra), b+extra[:,None]*old, pool)
         f.u[:], f.v[:] = predictor.T.reshape(2,*m.shape)
-        defect = correct(m,f,alpha*m.volume/a.diagonal().reshape(m.shape),beta)
+        defect = correct(m,f,alpha*m.volume/a.diagonal().reshape(m.shape),beta,device)
         a,b = equations(m,f,mu,lid)
         velocity = np.column_stack((f.u.ravel(),f.v.ravel()))
         residual = abs(a@velocity-b).max(axis=0)/(m.volume*lid**2)

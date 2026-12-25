@@ -13,3 +13,7 @@ max_iterations = 5000
 [output]
 directory = "results"
 interval = 100
+
+[compute]
+device = "cpu" # "gpu" for Metal pressure correction
+cores = 1      # 1 shared LU, 2 concurrent momentum solves

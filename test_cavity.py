@@ -35,3 +35,23 @@ class CavityTests(unittest.TestCase):
             error = np.interp(coords,*profile)-ref
             print('RMS, max',np.sqrt(np.mean(error**2)),abs(error).max())
             self.assertLess(abs(error).max(),.06)
+
+    def test_parallel_momentum(self):
+        from cavity_core.linear import workers, predictor
+        m = Mesh(6,8)
+        a, _ = momentum(m,Fields(m),.01,1)
+        b = np.random.default_rng(3).normal(size=(48,2))
+        with workers({'cores':2}) as pool:
+            result = predictor(a,b,pool)
+        np.testing.assert_allclose(a@result,b,atol=1e-12)
+
+    def test_metal_pressure(self):
+        import importlib.util
+        if not importlib.util.find_spec('mlx'):
+            self.skipTest('Optional MLX unavailable')
+        from cavity_core.linear import pressure
+        a = matrix(np.ones((5,8)),np.ones((6,7)))
+        rhs = np.random.default_rng(5).normal(size=48)
+        rhs -= rhs.mean()
+        dp = pressure(a,rhs,'gpu')
+        np.testing.assert_allclose(a@np.r_[0,dp],rhs,atol=1e-9)

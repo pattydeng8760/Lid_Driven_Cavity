@@ -31,12 +31,13 @@ class LidDrivenCavity:
                           iteration, *errors, elapsed)
 
     def run_simple(self):
+        self.log.info('----> Compute %s', self.case.get('compute', {'device':'cpu','cores':1}))
         self.log.info('Beginning SIMPLE solve'.center(80, '.'))
         self.log.info('    Iter   x-momentum    y-momentum    div before    div after     time [s]')
         with (self.directory/'history.csv').open('w', buffering=1) as stream:
             self.writer = csv.writer(stream)
             self.writer.writerow(['iteration','u','v','predicted_div','corrected_div','seconds'])
-            solve(self.mesh, self.fields, self.re, self.lid, self.settings, self.record)
+            solve(self.mesh, self.fields, self.re, self.lid, self.settings, self.record, self.case.get('compute'))
         self.log.info('----> SIMPLE converged')
 
     def save_results(self):
