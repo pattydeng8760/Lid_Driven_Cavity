@@ -1,0 +1,15 @@
+[mesh]
+nx = 500
+ny = 500
+[fluid]
+re = 100
+[walls]
+lid = 1.0
+[numerics]
+velocity_relaxation = 0.7
+pressure_relaxation = 0.3
+tolerance = 1e-7
+max_iterations = 5000
+[output]
+directory = "results"
+interval = 100
