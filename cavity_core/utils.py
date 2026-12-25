@@ -56,6 +56,8 @@ def setup_logging(directory, case):
         try:
             yield logger
         except Exception:
+            # Python prints the uncaught traceback on stderr. Keep a copy in the file.
+            logger.removeHandler(logger.handlers[0])
             logger.exception('Cavity solve failed')
             raise
         finally:

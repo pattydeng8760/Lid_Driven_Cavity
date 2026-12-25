@@ -22,7 +22,7 @@ def average(a, axis):
     return (a[:-1]+a[1:])/2 if axis == 0 else (a[:,:-1]+a[:,1:])/2
 
 
-def correct(m, f, d, alpha, device="cpu", mobility=None):
+def correct(m, f, d, alpha, device="cpu", mobility=None, rms=False):
     """
     Enforce cell continuity using the momentum-interpolated face fluxes.
 
@@ -41,9 +41,12 @@ def correct(m, f, d, alpha, device="cpu", mobility=None):
     mobility : optional ndarray (nx
         ny), velocity correction coefficient
 
+    rms : bool
+        Select RMS instead of maximum for the predicted imbalance.
+
     Returns:
     --------
-    Scalar maximum predicted flux imbalance per volume. Updates u, v, p and face flows in place.
+    Scalar predicted predicted flux imbalance per volume. Updates u, v, p and face flows in place.
     """
     gx, gy = gradient(f.p,m)
     mobility = d if mobility is None else mobility
@@ -72,7 +75,7 @@ def correct(m, f, d, alpha, device="cpu", mobility=None):
     f.u -= mobility*px
     f.v -= mobility*py
     f.p += alpha*dp  # Relaxed pressure update
-    return abs(rhs).max()/m.volume
+    return (np.sqrt(np.mean(rhs**2)) if rms else abs(rhs).max())/m.volume
 
 
 def equations(m,f,mu,lid,scheme):
@@ -180,6 +183,11 @@ def iterations(m,f,re,lid,settings,record,pool,device,threads):
     if not (re > 0 and lid > 0 and 0 < alpha <= 1 and 0 < beta <= 1 and tol > 0):
         raise ValueError("Check Re, lid speed, relaxation and tolerance")
     # Set viscosity from the unit cavity width and density.
+    mode = settings.get('residual', 'max')
+    if mode not in ('max', 'normalized_rms'):
+        raise ValueError('Choose max or normalized_rms')
+    rms = mode == 'normalized_rms'
+    reference = np.zeros(3)  # Independent startup peaks for u, v and predicted continuity
     mu = lid/re  # L = rho = 1
     a,b = equations(m,f,mu,lid,scheme)
     for step in range(1,settings['max_iterations']+1):
@@ -204,16 +212,25 @@ def iterations(m,f,re,lid,settings,record,pool,device,threads):
                 raise ValueError("SIMPLEC needs positive row sums and velocity relaxation below one")
             mobility = m.volume/denominator
         # Reassemble the physical equations with the corrected advecting fluxes.
-        defect = correct(m,f,d,beta,device,mobility)
+        defect = correct(m,f,d,beta,device,mobility,rms)
         a,b = equations(m,f,mu,lid,scheme)
         velocity = np.column_stack((f.u.ravel(),f.v.ravel()))
         # Normalize the largest integrated defects by the cell volume and lid scales.
-        residual = abs(a@velocity-b).max(axis=0)/(m.volume*lid**2)
+        error = a@velocity-b
+        residual = abs(error).max(axis=0)/(m.volume*lid**2)
+        if rms:
+            # Freeze the reference after five sweeps. Keep corrected continuity
+            # absolute because pressure correction already drives it to roundoff.
+            current = np.r_[np.sqrt(np.mean(error**2,axis=0))/(m.volume*lid**2), defect/lid]
+            if step <= 5:
+                reference = np.maximum(reference,current)
+            scaled = current / np.where(reference > 0, reference, 1.0)
+            residual, defect = scaled[:2], scaled[2]*lid
         metrics = [*residual,defect/lid,abs(balance(f.fx,f.fy)).max()/m.volume/lid]
         if not np.isfinite(metrics).all():
             raise FloatingPointError(step)
         # Check all four residuals after recording this sweep.
         record(step,*metrics)
-        if max(metrics) < tol:
+        if (not rms or step >= 5) and max(metrics) < tol:
             return True
     return False

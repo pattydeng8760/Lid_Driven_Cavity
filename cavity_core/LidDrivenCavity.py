@@ -120,6 +120,8 @@ class LidDrivenCavity:
         None. Updates fields, sets self.converged and writes history.csv.
         """
         self.log.info('Beginning SIMPLE solve'.center(80, '.'))
+        if self.settings.get('residual') == 'normalized_rms':
+            self.log.info('Normalized RMS (peak over first 5 sweeps), div after = absolute maximum')
         self.log.info('    Iter   x-momentum    y-momentum    div before    div after     time [s]')
         # Keep the residual file open throughout the nonlinear solve.
         with (self.directory/'history.csv').open('w', buffering=1) as stream:

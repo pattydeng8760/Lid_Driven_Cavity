@@ -1,16 +1,17 @@
 [mesh]
-nx = 512
-ny = 512
+nx = 1024
+ny = 1024
 [fluid]
-re = 100
+re = 500
 [walls]
 lid = 1.0
 [numerics]
+residual = "normalized_rms" # normalized_rms or max
 coupling = "simplec" # simple or simplec
 convection = "central" # upwind or central
 velocity_relaxation = 0.7
 pressure_relaxation = 0.3
-tolerance = 1e-4
+tolerance = 1e-3
 max_iterations = 1000
 [output]
 directory = "results"

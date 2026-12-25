@@ -126,8 +126,18 @@ def stencil_predictor(a, rhs, old, ny, cores):
     for row, offset in enumerate([0,-ny,ny,-1,1]):
         coefficients[row,max(0,-offset):n-max(0,offset)] = a.diagonal(offset)
     x = old.copy(order='C')  # Preserve the previous iterate
-    # Verify the returned solution independently against the sparse equations.
-    status = kernel(n,ny,cores,coefficients,np.ascontiguousarray(rhs),x,1e-11)
-    if not status or not np.isfinite(x).all() or abs(a@x-rhs).max() > 1e-10*abs(rhs).max():
-        raise RuntimeError('OpenMP momentum residual failed')
-    return x
+    # BiCGSTAB uses relative L2 norms. A localized defect can still exceed
+    # the independent maximum cell residual, especially on a large mesh.
+    source = np.ascontiguousarray(rhs)
+    limit = 1e-10*abs(rhs).max()
+    for attempt, tolerance in enumerate((1e-11, 1e-13, 1e-14)):
+        status = kernel(n,ny,cores,coefficients,source,x,tolerance)
+        error = abs(a@x-rhs).max()
+        if status and np.isfinite(error) and error <= limit:
+            return x
+
+        # Restart with a fresh residual. Discard a broken recurrence.
+        if not np.isfinite(error):
+            x[:] = old
+    raise RuntimeError(f'OpenMP momentum failed after {attempt+1} attempts at {cores} threads '
+                       f'(status={status}, max residual={error:.6e}, limit={limit:.6e})')

@@ -54,6 +54,7 @@ class CavityTests(unittest.TestCase):
         # Load the numerical controls used by the regression case.
         with open('cavity.toml','rb') as stream:
             settings = tomllib.load(stream)['numerics']
+        settings.update(residual="max", tolerance=1e-4, max_iterations=1000)
         m = Mesh(40,40)
         f = Fields(m)
         solve(m,f,100,1,settings,lambda *args: None)
@@ -189,3 +190,28 @@ class CavityTests(unittest.TestCase):
                                   dict(momentum='bicgstab',cores=4,pressure='multigrid')))
             for key in ('u','v','p','fx','fy'):
                 np.testing.assert_allclose(getattr(flow,key),getattr(reference,key),atol=1e-8)
+
+    def test_local_momentum_defect(self):
+        """
+        Exercise a localized error below the relative L2 stopping threshold.
+
+        Parameters:
+        -----------
+        None. Both velocity columns contain 1024 unit sources.
+
+        Returns:
+        --------
+        None. Checks the maximum cell defect after the restart.
+        """
+        from pathlib import Path
+        from scipy.sparse import eye
+        from cavity_core.linear import stencil_predictor
+        if not Path('cavity_core/stencil.so').exists():
+            self.skipTest('Build the native kernel with make')
+
+        # The first guess passes the L2 test but fails the cellwise check.
+        rhs = np.ones((1024,2))
+        old = rhs.copy()
+        old[0,0] += 2e-10
+        velocity = stencil_predictor(eye(1024,format='csr'),rhs,old,32,2)
+        self.assertLessEqual(abs(velocity-rhs).max(),1e-10)

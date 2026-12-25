@@ -32,6 +32,7 @@ Use lowercase strings exactly as shown. Each example matches the supplied [cavit
 | numerics | `convection` | `"upwind"` | `"upwind"` | `"upwind"` for first-order upwind or `"central"` for second-order central differencing |
 | numerics | `velocity_relaxation` | 0.7 | Required | SIMPLE accepts (0, 1]. SIMPLEC requires (0, 1) and positive relaxed row sums |
 | numerics | `pressure_relaxation` | 0.3 | Required | (0, 1] for either coupling |
+| numerics | `residual` | `"normalized_rms"` | `"max"` | Startup-normalized RMS or absolute scaled maximum |
 | numerics | `tolerance` | 1e-4 | Required | Positive threshold for all four normalized residuals |
 | numerics | `max_iterations` | 1000 | Required | Positive integer. At the limit the solver warns and saves the latest fields |
 | output | `directory` | `"results"` | Required | Absolute path or path relative to the working directory |
@@ -72,14 +73,16 @@ For the 40² Re 100 case a single timing gave 3.01 s with one worker and 3.37 s 
 
 ## 1. Governing equations and boundary conditions
 
-Let $L$ denote the cavity width, $U$ the lid speed, $\rho$ the constant density and $\nu$ the kinematic viscosity. In units of $L$, $U$ and $\rho U^2$, the steady Newtonian equations are
+Let $L$ denote the cavity width, $U$ the lid speed, $\rho$ the constant density and $\nu$ the kinematic viscosity. In units of $L$, $U$ and $\rho U^2$, the steady incompressible Navier–Stokes equations for velocity $\mathbf{u}=(u,v)$ and pressure $p$ are
 
 $$
-\nabla\cdot\mathbf u=0,\qquad
-\nabla\cdot(\mathbf u\otimes\mathbf u)
-=-\nabla p+\frac{1}{Re}\nabla^2\mathbf u,
+\nabla\cdot\mathbf{u}=0,\qquad
+(\mathbf{u}\cdot\nabla)\mathbf{u}
+=-\nabla p+\frac{1}{Re}\nabla^2\mathbf{u},
 \qquad Re=\frac{UL}{\nu}.
 $$
+
+Applying continuity gives the conservative form $\nabla\cdot(\mathbf{u}\mathbf{u})$ of the convective term. The components of the momentum flux tensor $\mathbf{u}\mathbf{u}$ are $u_i u_j$.
 
 The implementation retains the configured speed, sets $L=\rho=1$ and uses $\mu=U/Re$. Divide exported velocities by $U$ and pressure by $U^2$ for benchmark comparisons. The upper face has $(u,v)=(U,0)$ and every other wall has $(0,0)$. All normal wall fluxes vanish. The two faces adjoining each upper corner impose their own tangential data. The discontinuity produces singular corner gradients. Initial velocities, fluxes and pressure are zero.
 
@@ -88,7 +91,7 @@ The implementation retains the configured speed, sets $L=\rho=1$ and uses $\mu=U
 For cell $P=(i,j)$ of volume $V=\Delta x\Delta y$ per unit depth, integration and the divergence theorem give the balance for either velocity component $q$,
 
 $$
-\sum_f F_f q_f=\sum_f \mu A_f (\nabla q)_f\cdot\mathbf n_f - V(\nabla p)_{q,P},
+\sum_f F_f q_f=\sum_f \mu A_f (\nabla q)_f\cdot\mathbf{n}_f - V(\nabla p)_{q,P},
 \qquad \sum_f F_f=0.
 $$
 
@@ -119,7 +122,7 @@ The two components share a sparse five-point operator. Cell gradients use center
 For an interior face oriented from $P$ toward $N$, let the overbar denote arithmetic interpolation and $d_P=\alpha_u V/a_P$. The Rhie–Chow face predictor uses a compact pressure difference to couple alternating cell pressures to continuity,
 
 $$
-F_f^*=A_f\left[\overline{\mathbf u^*+d\nabla p^k}\cdot\mathbf n_f
+F_f^*=A_f\left[\overline{\mathbf{u}^*+d\nabla p^k}\cdot\mathbf{n}_f
 -\bar d_f\frac{p_N^k-p_P^k}{\delta_{PN}}\right].
 $$
 
@@ -132,12 +135,14 @@ $$
 Prescribed wall fluxes receive zero correction. The CPU solver eliminates the first pressure unknown to impose $p'_{0,0}=0$. Both paths apply the same face coefficients and update the cells using
 
 $$
-\mathbf u^{k+1}=\mathbf u^*-d\nabla p',\qquad p^{k+1}=p^k+\alpha_p p'.
+\mathbf{u}^{k+1}=\mathbf{u}^*-d\nabla p',\qquad p^{k+1}=p^k+\alpha_p p'.
 $$
 
 ### 2.3 Iteration and stopping criteria
 
-Each sweep assembles momentum from the corrected fluxes, predicts velocity, interpolates face flow, solves continuity for the pressure increment and corrects fields. The solver rebuilds the unrelaxed equations at the updated state. The maximum absolute momentum defects are divided by $VU^2$. Maximum absolute cell flux imbalances before and after pressure correction are divided by $VU$. All four must fall below tolerance. The iteration count measures nonlinear convergence. Physical time integration lies outside this steady formulation.
+Each sweep assembles momentum from the corrected fluxes, predicts velocity, interpolates face flow, solves continuity for the pressure increment and corrects fields. The solver rebuilds the unrelaxed equations at the updated state. With `residual = "normalized_rms"`, take the root mean square across cells for each momentum defect and predicted divergence. Divide each by its own largest RMS over the first five sweeps, following the [STAR-CCM+ startup normalization convention](https://community.sw.siemens.com/s/article/What-is-the-difference-between-normalized-and-un-normalized-residuals-Which-one-should-I-be-using). During startup use the running peak. A zero reference uses unity. Convergence checks begin at sweep five. A value of 1e-4 represents a four-decade reduction from that equation's reference.
+
+With `residual = "max"`, use maximum absolute momentum defects divided by cell volume and squared lid speed and maximum predicted flow imbalance divided by cell volume and lid speed. Both modes retain the maximum corrected cell divergence scaled by lid speed as a local conservation check. All four must fall below tolerance. The iteration count measures nonlinear convergence. Physical time integration lies outside this steady formulation.
 
 ## 3. Implementation and visualization
 
