@@ -140,7 +140,8 @@ def stage(m, f, base, forcing, duration, theta, case, pool):
 
     Returns:
     --------
-    int, number of predictor passes. Mutates the stage fields and face flows.
+    int and ndarray (2,), predictor count and scaled maximum u and v defects.
+    Updates the stage fields and shared mass flows in place.
     """
     controls = case['time']
     compute = case.get('compute',{})
@@ -203,16 +204,21 @@ def stage(m, f, base, forcing, duration, theta, case, pool):
             else:
                 break  # Diagonal explicit predictor has no neighbor defect.
 
-        if not theta:
-            return outer
-        # Recheck the full nonlinear equations including deferred convection.
-        error = mass*(velocity(f)-old)-forcing-theta*transport(
-            m,f,case['fluid']['dynamic_viscosity'],lid,case['numerics'].get('convection','upwind'))
+        # Evaluate the time-discrete momentum defect after pressure correction.
+        # Explicit stages already include all transport in the known force.
+        error = mass*(velocity(f)-old)-forcing
+        if theta:
+            error -= theta*transport(m,f,case['fluid']['dynamic_viscosity'],lid,
+                                     case['numerics'].get('convection','upwind'))
         error += m.volume*np.column_stack([g.ravel() for g in gradient(f.p,m)])
-        # Face transport must also settle before accepting the nonlinear step.
+        residuals = abs(error).max(axis=0)/(mass*lid)
+        if not np.isfinite(residuals).all():
+            raise FloatingPointError('Nonfinite PISO momentum residual')
+
+        # Face transport must also settle before accepting an implicit step.
         change = max(abs(f.fx-previous_x).max()/m.dy,abs(f.fy-previous_y).max()/m.dx)/(rho*lid)
-        if max(abs(error).max()/(mass*lid),change) < controls['inner_tolerance']:
-            return outer
+        if not theta or max(*residuals,change) < controls['inner_tolerance']:
+            return outer, residuals
     raise RuntimeError('PISO momentum defect above inner_tolerance. Reduce dt or increase max_outer.')
 
 
@@ -231,6 +237,7 @@ def advance(runner):
     """
     case, m, f = runner.case, runner.mesh, runner.fields
     options = case['time']
+    run_start = getattr(runner, "start", perf_counter())
     method, dt = options['method'], options['dt']
     compute = case.get('compute',{})
     lid, rho, mu = runner.lid, runner.rho, runner.mu
@@ -252,7 +259,7 @@ def advance(runner):
                              cores=compute.get('cores',1) if compute.get('momentum','lu')=='lu' else 1)) as pool, \
             (run_dir/'history.csv').open('w',buffering=1) as stream:
         writer = csv.writer(stream)
-        writer.writerow(['step','time_s','cfl','outer','max_divergence','kinetic_energy','compute_s','step_wall_s'])
+        writer.writerow(['step','time_s','cfl','outer','max_divergence','kinetic_energy','u_residual','v_residual','continuity','step_wall_s','run_wall_s'])
         for step in range(1,options['steps']+1):
             start = perf_counter()
             check_cfl(m,f,rho,mu,lid,options)
@@ -274,13 +281,13 @@ def advance(runner):
                 force = np.zeros_like(base[0]) if theta == 1 else .5*force
 
             # Only publish finite, mass-conserving states that pass the CFL guard.
-            outer = stage(m,f,base,force,dt,theta,case,pool)
+            outer, residuals = stage(m,f,base,force,dt,theta,case,pool)
             cfl = check_cfl(m,f,rho,mu,lid,options)
             divergence = abs(balance(f.fx,f.fy)).max()/(rho*m.volume)
+            continuity = divergence/lid  # Unit cavity width [m]
             energy = .5*rho*m.volume*np.sum(f.u**2+f.v**2)
             if not np.isfinite([cfl,divergence,energy]).all() or divergence/lid > runner.settings['tolerance']:
                 raise FloatingPointError(f'PISO continuity or finite-value check failed at step {step}')
-            compute_s = perf_counter()-start
             if step % options['save_interval'] == 0 or step == options['steps']:
                 path = run_dir/f'flow_{step:07d}.vtu'
                 write_vtu(path,m,f,lid,rho)
@@ -289,21 +296,27 @@ def advance(runner):
                 frames.append(f'<DataSet timestep="{step*dt:.16g}" file="{path.name}"/>')
                 collection.write_text('<VTKFile type="Collection" version="0.1" byte_order="LittleEndian"><Collection>'
                                                 + ''.join(frames) + '</Collection></VTKFile>')
-            # Include scheduled VTU and GIF work in the total step time.
-            wall_s = perf_counter()-start
-            writer.writerow([step,step*dt,cfl,outer,divergence,energy,compute_s,wall_s])
+            # Use a common endpoint after all scheduled snapshot work.
+            end = perf_counter()
+            step_wall_s = end-start
+            run_wall_s = end-run_start
+            writer.writerow([step,step*dt,cfl,outer,divergence,energy,*residuals,continuity,step_wall_s,run_wall_s])
             runner.log.info(
                 '\n%s\nTime step %d / %d\n'
                 '    Current physical time    = %.10g s / %.10g s\n'
                 '    Timestep size            = %.10g s\n\n'
                 '    CFL                      = %.5g\n'
                 '    Outer passes             = %d\n'
+                '    Residuals (scaled maximum)\n'
+                '        u-momentum           = %.5e\n'
+                '        v-momentum           = %.5e\n'
+                '        Continuity           = %.5e\n\n'
                 '    Maximum divergence       = %.5e 1/s\n'
                 '    Kinetic energy per depth = %.6e J/m\n\n'
-                '    Solver compute time      = %.6f s\n'
-                '    Total step wall time     = %.6f s\n%s\n',
+                '    Step wall time           = %.6f s\n'
+                '    Total run wall time      = %.6f s\n%s\n',
                 '-'*65,step,options['steps'],step*dt,options['steps']*dt,dt,
-                cfl,outer,divergence,energy,compute_s,wall_s,'-'*65)
+                cfl,outer,*residuals,continuity,divergence,energy,step_wall_s,run_wall_s,'-'*65)
     runner.log.info('Completed %d physical steps, t=%g s. Saved %s',options['steps'],
                     options['steps']*dt,collection)
     runner.converged = True  # All requested physical steps completed

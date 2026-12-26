@@ -692,7 +692,10 @@ Speed uses a fixed range from zero to one. The solver renders directly into the 
 
 The animation follows `time.save_interval` and includes the last step. For example, 100 steps saved every 10 steps give 10 frames. Use a smaller interval if you want more frames. Playback accepts integer rates from 1 to 50 frames per second, rounded to GIF timing precision. With no explicit GIF flag, the animation follows `output.plots`. Steady runs skip animation.
 
-PISO prints each accepted step to the terminal and log. In history.csv, `compute_s` measures the last step through the conservation checks and `step_wall_s` includes scheduled snapshot and GIF encoding time. The output interval controls steady reporting only.
+Each accepted PISO step prints `u_residual`, `v_residual` and `continuity` and saves them in history.csv. The momentum values are the maximum absolute component defects of (58) after the final projection, divided by $MU/\Delta t$. Continuity is the maximum corrected absolute divergence times $L/U$. The dimensional maximum divergence remains available in 1/s. These transient metrics use fixed scales independent of the steady startup RMS option. Explicit stage defects can approach roundoff even with significant time discretization error.
+
+PISO reports two elapsed times per accepted step in the terminal, log and `history.csv`. `step_wall_s` covers the current step including scheduled snapshot output. `run_wall_s` measures elapsed time since case startup through the same instant, including setup and previous reporting. The final run summary also includes post-processing. Physical simulation time is stored separately in `time_s`.
+
 
 Open flow.pvd in ParaView for physical-time animation. history.csv stores step, seconds, end-of-step advective CFL, outer passes, maximum corrected divergence and kinetic energy per depth.  Numerical snapshots use the save interval. Final contours and CSV profiles use the last accepted state. The steady Ghia overlay is suppressed in transient runs.
 

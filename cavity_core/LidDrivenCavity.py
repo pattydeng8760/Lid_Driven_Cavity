@@ -245,5 +245,5 @@ class LidDrivenCavity:
             else:
                 self.run_simple()
             self.post_process()
-            self.log.info('The total compute time is %.3f s', time.perf_counter()-self.start)
+            self.log.info('The total run wall time is %.3f s', time.perf_counter()-self.start)
         return self.fields

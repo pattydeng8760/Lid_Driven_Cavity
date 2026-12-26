@@ -119,6 +119,19 @@ class TimeTests(unittest.TestCase):
             ET.parse(self.path/row.get('file'))
         self.assertGreater(f.u.max(),0.)
 
+        # Cumulative elapsed time includes every completed step and reporting overhead.
+        history = np.genfromtxt(self.path/'history.csv',names=True,delimiter=',')
+        # Backward Euler accepts only corrected momentum defects below tolerance.
+        for key in ('u_residual','v_residual'):
+            self.assertTrue(np.all(history[key] < self.case['time']['inner_tolerance']))
+        np.testing.assert_allclose(history['continuity'],history['max_divergence'])
+        log = next(self.path.glob('log*.txt')).read_text()
+        for label in ('u-momentum','v-momentum','Continuity'):
+            self.assertEqual(log.count(label+' '),5)
+        self.assertEqual(history.dtype.names[-2:],('step_wall_s','run_wall_s'))
+        self.assertTrue(np.all(history['step_wall_s'] > 0))
+        self.assertTrue(np.all(np.diff(np.r_[0,history['run_wall_s']]) >= history['step_wall_s']))
+
         # Check the final frame decodes and the temporary workspace is gone.
         from PIL import Image
         folder = self.path/'animations'
