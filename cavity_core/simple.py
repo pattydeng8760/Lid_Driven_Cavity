@@ -61,6 +61,33 @@ def correct(m, f, d, alpha, device="cpu", mobility=None, rms=False,rho=1.0):
     # Reconstruct interior normal fluxes while preserving impermeable walls.
     fx[:] = rho*average(f.u+d*gx,0)*m.dy - x*np.diff(f.p,axis=0)
     fy[:] = rho*average(f.v+d*gy,1)*m.dx - y*np.diff(f.p,axis=1)
+    dp, rhs = project_fluxes(m,f,x,y,device)
+    # Apply the full velocity correction and relax the pressure increment.
+    px, py = gradient(dp,m)
+    f.u -= mobility*px
+    f.v -= mobility*py
+    f.p += alpha*dp  # Relaxed pressure update
+    return (np.sqrt(np.mean(rhs**2)) if rms else abs(rhs).max())/(rho*m.volume)
+
+
+def project_fluxes(m,f,x,y,device):
+    """
+    Solve the pinned pressure equation and correct shared face flows.
+
+    Parameters:
+    -----------
+    m, f : Mesh, Fields
+        Cell geometry and predicted mass flows on the two face grids.
+    x, y : ndarray (nx-1, ny), (nx, ny-1)
+        Internal pressure conductances including density.
+    device : str
+        cpu, gpu or multigrid.
+
+    Returns:
+    --------
+    Pressure increment (nx, ny) and negative predicted imbalance (nx*ny,).
+    """
+    fx, fy = f.fx[1:-1], f.fy[:,1:-1]
     # Use the negative predicted outflow as the pressure source.
     a = matrix(x,y)
     rhs = -balance(f.fx,f.fy).ravel()
@@ -74,15 +101,10 @@ def correct(m, f, d, alpha, device="cpu", mobility=None, rms=False,rho=1.0):
     # Correct shared face fluxes before updating cell velocities.
     fx -= x*np.diff(dp,axis=0)
     fy -= y*np.diff(dp,axis=1)
-    # Apply the full velocity correction and relax the pressure increment.
-    px, py = gradient(dp,m)
-    f.u -= mobility*px
-    f.v -= mobility*py
-    f.p += alpha*dp  # Relaxed pressure update
-    return (np.sqrt(np.mean(rhs**2)) if rms else abs(rhs).max())/(rho*m.volume)
+    return dp, rhs
 
 
-def equations(m,f,mu,lid,scheme):
+def equations(m,f,mu,lid,scheme, pressure=True):
     """
     Include the integrated pressure force in both momentum sources.
 
@@ -98,13 +120,15 @@ def equations(m,f,mu,lid,scheme):
         upper wall speed in the positive x direction
     scheme : str
         convection discretization
+    pressure : bool
+        Include pressure forces for the steady predictor.
 
     Returns:
     --------
     Sparse operator (N, N) and source (N, 2) ordered by u and v, N = nx*ny.
     """
     a, source = momentum(m,f,mu,lid,"upwind" if scheme in schemes else scheme)
-    gx, gy = gradient(f.p,m)
+    gx, gy = gradient(f.p,m) if pressure else (np.zeros(m.shape),np.zeros(m.shape))
     rhs = np.column_stack(((source-m.volume*gx).ravel(),(-m.volume*gy).ravel()))
     if scheme in schemes:
         # Move the difference from implicit upwind to the source. Both

@@ -54,7 +54,8 @@ class CavityTests(unittest.TestCase):
         # Load the numerical controls used by the regression case.
         with open('cavity.toml','rb') as stream:
             settings = tomllib.load(stream)['numerics']
-        settings.update(residual="max", tolerance=1e-4, max_iterations=1000)
+        settings.update(residual="max", tolerance=1e-4, max_iterations=1000,
+                        coupling="simple",convection="upwind")
         m = Mesh(40,40)
         f = Fields(m)
         solve(m,f,.01,1,settings,lambda *args: None)
@@ -135,7 +136,7 @@ class CavityTests(unittest.TestCase):
             case["fluid"] = dict(density=1., dynamic_viscosity=.01)
             case["initial"] = dict(u=0., v=0., p=0.)
             case['compute'] = dict(device='cpu', cores=1)
-            case['numerics']['max_iterations'] = 2
+            case['numerics'].update(max_iterations=2,coupling='simple')
             case['output']['directory'] = directory
             solver = LidDrivenCavity(case)
             solver.main()

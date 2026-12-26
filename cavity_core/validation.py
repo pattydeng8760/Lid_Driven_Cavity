@@ -19,8 +19,11 @@ def validate(case):
     if 're' in case.get('fluid',{}) or 'lid' in case.get('walls',{}):
         raise ValueError("Use fluid.density, fluid.dynamic_viscosity and walls.lid_velocity")
     # Validate required sections and numeric types before arithmetic.
+    numerics = case.get('numerics',{})
+    transient = isinstance(numerics,dict) and numerics.get('coupling') == 'piso'
+    required = 'tolerance' if transient else 'velocity_relaxation pressure_relaxation tolerance max_iterations'
     for section, keys in dict(mesh='nx ny',fluid='density dynamic_viscosity',walls='lid_velocity',
-                              numerics='velocity_relaxation pressure_relaxation tolerance max_iterations',
+                              numerics=required,
                               output='directory interval',initial='',compute='').items():
         values = case.get(section,{})
         if not isinstance(values,dict):
@@ -45,14 +48,14 @@ def validate(case):
     controls = case['numerics']
     compute = case.get('compute',{})
     for options,key,choices in [(controls,'convection',('upwind','central',*schemes)),
-                                (controls,'coupling',('simple','simplec')),
+                                (controls,'coupling',('simple','simplec','piso')),
                                 (controls,'residual',('max','normalized_rms')),
                                 (compute,'device',('cpu','gpu')),
                                 (compute,'momentum',('lu','bicgstab')),
                                 (compute,'pressure',('direct','multigrid'))]:
         if options.get(key,choices[0]) not in choices:
             raise ValueError(f'Choose {key} from {choices}')
-    if max(controls['velocity_relaxation'],controls['pressure_relaxation']) > 1:
+    if not transient and max(controls['velocity_relaxation'],controls['pressure_relaxation']) > 1:
         raise ValueError('Relaxation cannot exceed 1')
     if controls.get('coupling') == 'simplec' and controls['velocity_relaxation'] == 1:
         raise ValueError('SIMPLEC requires velocity relaxation below 1')
@@ -63,3 +66,13 @@ def validate(case):
         raise ValueError('Multigrid requires CPU')
     if type(case['output'].get('plots',True)) is not bool:
         raise ValueError('output.plots must be a boolean')
+
+    if type(case['output'].get('gif',True)) is not bool:
+        raise ValueError('output.gif must be a boolean')
+    fps = case['output'].get('gif_fps',20)
+    if type(fps) is not int or not 1 <= fps <= 50:
+        raise ValueError('Choose output.gif_fps between 1 and 50')
+
+    if controls.get('coupling') == 'piso':
+        from .time_stepping import validate_time
+        validate_time(case.get('time',{}))

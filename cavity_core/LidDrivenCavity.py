@@ -6,6 +6,7 @@ from .validation import validate
 from .post import reference_profiles, plot_case
 from .grid import Mesh, Fields
 from .simple import solve
+from .time_stepping import advance, check_cfl
 from .output import write_vtu, profiles
 from .utils import setup_logging
 
@@ -31,6 +32,7 @@ class LidDrivenCavity:
         self.rho = case['fluid']['density']
         self.mu = case['fluid']['dynamic_viscosity']
         self.re = self.rho*self.lid/self.mu  # Unit width [m]
+        self.transient = case["numerics"].get("coupling") == "piso"
         self.settings = case['numerics']
         # Configure result paths and progress reporting.
         self.directory = Path(case['output']['directory'])
@@ -51,7 +53,7 @@ class LidDrivenCavity:
         """
         validate(self.case)
         initial = self.case.get('initial', {})
-        self.reference = reference_profiles(self.re, self.case['output'].get('reference'))
+        self.reference = {} if self.transient else reference_profiles(self.re, self.case['output'].get('reference'))
         self.prepare_grid()
 
         # Initialize interior normal flows per unit depth. Walls remain impermeable.
@@ -60,6 +62,10 @@ class LidDrivenCavity:
             getattr(f,key).fill(initial.get(key,0.0))
         f.fx[1:-1] = self.rho*f.u[:-1]*self.mesh.dy
         f.fy[:,1:-1] = self.rho*f.v[:,:-1]*self.mesh.dx
+        if self.transient:
+            # Check startup CFL with both the initial state and the driven lid.
+            cfl = check_cfl(self.mesh,f,self.rho,self.mu,self.lid,self.case['time'])
+            self.log.info('----> Initial CFL = %g', cfl)
         self.log.info('----> Initial u=%g, v=%g, p=%g', f.u[0,0],f.v[0,0],f.p[0,0])
 
     def prepare_grid(self):
@@ -104,6 +110,8 @@ class LidDrivenCavity:
             'output': self.case['output'],
         }
 
+        if self.transient:
+            sections['time'] = self.case['time']
         # Align values across all sections for comparison between runs.
         width = max(len(key) for options in sections.values() for key in options)
         for section, options in sections.items():
@@ -203,10 +211,13 @@ class LidDrivenCavity:
         """
         self.save_results()
         if self.case['output'].get('plots',True):
-            if not self.reference:
+            if self.transient:
+                self.log.info('----> Transient centerlines at t=%g s', self.case['time']['steps']*self.case['time']['dt'])
+            elif not self.reference:
                 self.log.info('----> No reference at Re=%g. Plotting computed profiles only.', self.re)
             plot_case(self.directory,self.mesh,self.fields,self.lid,self.re,
-                      self.reference,self.converged,self.rho)
+                      self.reference,self.converged,self.rho,
+                      self.case['time']['steps']*self.case['time']['dt'] if self.transient else None)
             self.log.info('----> Saved contours, streamlines, vectors and centerlines in %s', self.directory)
 
     def main(self):
@@ -225,11 +236,14 @@ class LidDrivenCavity:
         self.start = time.perf_counter()  # Wall-clock start [s]
         self.directory.mkdir(exist_ok=True, parents=True)
         with setup_logging(self.directory, self.case) as self.log:
-            self.log.info('Steady lid-driven cavity'.center(80, '.'))
+            self.log.info(('Transient' if self.transient else 'Steady') + ' lid-driven cavity')
             # Prepare, solve and export within one logging session.
             self.pre_process()
             self.log_settings()
-            self.run_simple()
+            if self.transient:
+                advance(self)
+            else:
+                self.run_simple()
             self.post_process()
             self.log.info('The total compute time is %.3f s', time.perf_counter()-self.start)
         return self.fields

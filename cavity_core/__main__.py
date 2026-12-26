@@ -8,7 +8,7 @@ from . import LidDrivenCavity
 
 def main(args=None):
     """
-    Read the case file and launch the steady calculation.
+    Read the case file and launch the configured cavity calculation.
 
     Parameters:
     -----------

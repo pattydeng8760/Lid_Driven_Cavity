@@ -41,7 +41,7 @@ def reference_profiles(re, path=None):
     return {}
 
 
-def plot_case(directory, m, f, lid, re, reference, converged, rho=1.0):
+def plot_case(directory, m, f, lid, re, reference, converged, rho=1.0, time_s=None):
     """
     Render four cell quantities, two flow overlays and centerline cuts.
 
@@ -59,6 +59,8 @@ def plot_case(directory, m, f, lid, re, reference, converged, rho=1.0):
         Optional u and v arrays (n, 2), coordinate and scaled velocity.
     converged : bool
         Outer convergence status for the plot titles.
+    time_s : float or None
+        Physical output time [s] for transient fields.
 
     rho : float
         Uniform fluid density [kg/m³].
@@ -80,6 +82,8 @@ def plot_case(directory, m, f, lid, re, reference, converged, rho=1.0):
     title = f'Re = {re:g}' + ('' if converged else ' (unconverged)')
 
     # Keep pressure on the native cell centers and scale by the inertial pressure scale.
+    if time_s is not None:
+        title += f', t = {time_s:g} s'
     for name, values, label in [('pressure',f.p.T/(rho*lid**2),'p/(ρU²)'),('u',u,'u/U'),
                                 ('v',v,'v/U'),('streamlines',speed,'Speed/U'),
                                 ('vectors',speed,'Speed/U')]:

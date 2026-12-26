@@ -1,6 +1,6 @@
 # Lid-Driven Cavity
 
-**A collocated finite-volume implementation of the steady incompressible Navier–Stokes equations**
+**A collocated finite-volume implementation of the steady and transient incompressible Navier–Stokes equations**
 
 A translating lid drives a clockwise circulation in a closed square. Viscous shear transfers momentum from the lid to the fluid, and pressure gradients turn the flow at the side walls. This Python solver uses SIMPLE pressure–velocity coupling to enforce conservation on a uniform Cartesian mesh.
 
@@ -23,7 +23,7 @@ The equivalent script entry point is `python run_cavity.py cavity.toml`. Copy [c
 The [case class](cavity_core/LidDrivenCavity.py) calls three stages in sequence.
 
 1. `pre_process()` checks the controls, loads reference samples and initializes the mesh. The optional `[initial]` section accepts uniform `u`, `v` and `p` in m/s, m/s and Pa, each defaulting to zero. Nonzero velocities seed interior flows as $\rho u_0\Delta y$ and $\rho v_0\Delta x$. The prescribed normal wall flow stays zero. Initial flow can therefore have a local continuity defect. The pressure increment at the first cell is zero, so the initial pressure sets the gauge.
-2. `run_simple()` advances the selected steady equations. The recorded residuals include the updated convection correction at each sweep.
+2. `coupling = "piso"` advances physical time with the [time package](cavity_core/time_stepping/piso.py). For SIMPLE and SIMPLEC, `run_simple()` advances the selected steady equations. The recorded residuals include the updated convection correction at each sweep.
 3. `post_process()` exports the fields and profiles. Set `plots = true` in `[output]` to generate pressure.png, u.png, v.png, streamlines.png, vectors.png and centerlines.png with Matplotlib. Both overlays use speed as the background. The streamlines follow interpolated cell velocities. The solver uses shared face fluxes for conservation. Runs reaching the iteration cap carry an unconverged label.
 
 The built-in comparison covers five interior samples per component at Re 100. For other Reynolds numbers the plot shows computed curves only unless you supply `reference = "reference.csv"` under `[output]`. Paths resolve from the working directory. Supply both components for the exact case Reynolds number. For example, these two Re 100 rows illustrate the format.
@@ -47,13 +47,13 @@ Use lowercase strings exactly as shown. Each example matches the supplied [cavit
 | fluid | `density` | 1.0 | Required | Positive density [kg/m³] |
 | fluid | `dynamic_viscosity` | 0.002 | Required | Positive dynamic viscosity [Pa·s] |
 | walls | `lid_velocity` | 1.0 | Required | Positive horizontal lid speed [m/s]. The other walls are stationary |
-| numerics | `coupling` | `"simple"` | `"simple"` | `"simple"` or `"simplec"` |
+| numerics | `coupling` | `"simple"` | `"simple"` | `"simple"`, `"simplec"` or `"piso"` |
 | numerics | `convection` | `"central"` | `"upwind"` | `upwind`, `central`, `linear_upwind`, `muscl`, `quick`, `limited_quick`, `tvd` |
-| numerics | `velocity_relaxation` | 0.7 | Required | SIMPLE accepts (0, 1]. SIMPLEC requires (0, 1) and positive relaxed row sums |
-| numerics | `pressure_relaxation` | 0.3 | Required | (0, 1] for either coupling |
+| numerics | `velocity_relaxation` | 0.7 | Steady only | SIMPLE accepts (0, 1]. SIMPLEC requires (0, 1) and positive relaxed row sums |
+| numerics | `pressure_relaxation` | 0.3 | Steady only | (0, 1] for either coupling |
 | numerics | `residual` | `"normalized_rms"` | `"max"` | Startup-normalized RMS or absolute scaled maximum |
 | numerics | `tolerance` | 1e-4 | Required | Positive threshold for all four normalized residuals |
-| numerics | `max_iterations` | 1000 | Required | Positive integer. At the limit the solver warns and saves the latest fields |
+| numerics | `max_iterations` | 1000 | Steady only | Positive integer. At the limit the solver warns and saves the latest fields |
 | output | `directory` | `"results"` | Required | Absolute path or path relative to the working directory |
 | output | `interval` | 100 | Required | Positive integer spacing for terminal and log reports. CSV records every sweep |
 | compute | `device` | `"cpu"` | `"cpu"` | `"cpu"` or `"gpu"` for pressure correction |
@@ -414,13 +414,301 @@ $$
 a_P^{p'}=\sum_{f\,\mathrm{internal}}c_f. \tag{45}
 $$
 
-### 2.4 Iteration and stopping criteria
+### 2.4 Assembled matrix and solution sequence
+
+Let $N_c=n_x n_y$ and order the cell unknowns by $k=i n_y+j$. In (22) write the diagonal as $a_k$ and the positive neighbor weights as $e_k,w_k,n_k,s_k$ (a central coefficient may change sign). Each block below contains a line of $n_y$ cells. The matrix obtained by stacking all the control-volume equations is
+
+$$
+\mathbf{A}=
+\begin{bmatrix}
+\mathbf{B}_0&-\mathbf{E}_0& & \\
+-\mathbf{W}_1&\mathbf{B}_1&-\mathbf{E}_1& \\
+&\ddots&\ddots&\ddots\\
+&&-\mathbf{W}_{n_x-1}&\mathbf{B}_{n_x-1}
+\end{bmatrix}. \tag{46}
+$$
+
+The east and west blocks are diagonal. With local row indices $j$ and the x index suppressed, the diagonal block is
+
+$$
+\mathbf{B}_i=
+\begin{bmatrix}
+a_0&-n_0&&\\
+-s_1&a_1&-n_1&\\
+&\ddots&\ddots&\ddots\\
+&&-s_{n_y-1}&a_{n_y-1}
+\end{bmatrix}. \tag{47}
+$$
+
+Missing neighbors have zero coefficients. In particular the last north entry of a line cannot connect to the first south entry of the next line. The momentum predictor of (24) assembles one relaxed operator and a pair of source columns. Bold column symbols below denote the samples of a single component over all cells.
+
+$$
+\mathbf{A}_r=\mathbf{A}+(1/\alpha_u-1)\operatorname{diag}(\mathbf{A}). \tag{48}
+$$
+
+$$
+\mathbf{A}_r
+\begin{bmatrix}\mathbf{u}^{*}&\mathbf{v}^{*}\end{bmatrix}
+=\begin{bmatrix}\mathbf{b}_{u,r}&\mathbf{b}_{v,r}\end{bmatrix}. \tag{49}
+$$
+
+In (48) the diagonal operator returns a diagonal matrix. The columns in (49) include wall forcing, pressure force, relaxation and any explicit increment from (38). For fixed advecting fluxes, the coupled linearized problem can also be written in block form. Let $\mathbf{G}_x,\mathbf{G}_y$ denote integrated pressure gradients and $\mathbf{D}_x,\mathbf{D}_y$ the face-interpolated mass balance operators. The block $\mathbf{C}$ represents the pressure terms in the face interpolation (39), including the compact pressure jump. With known sources grouped on the right, the system has the structure
+
+$$
+\begin{bmatrix}
+\mathbf{A}_r&\mathbf{0}&\mathbf{G}_x\\
+\mathbf{0}&\mathbf{A}_r&\mathbf{G}_y\\
+\mathbf{D}_x&\mathbf{D}_y&\mathbf{C}
+\end{bmatrix}
+\begin{bmatrix}\mathbf{u}\\\mathbf{v}\\\mathbf{p}\end{bmatrix}
+=
+\begin{bmatrix}\mathbf{s}_u\\\mathbf{s}_v\\\mathbf{0}\end{bmatrix}. \tag{50}
+$$
+
+Eliminating the velocities formally gives the pressure Schur complement,
+
+$$
+\mathbf{S}=\mathbf{C}-\mathbf{D}_x\mathbf{A}_r^{-1}\mathbf{G}_x
+-\mathbf{D}_y\mathbf{A}_r^{-1}\mathbf{G}_y. \tag{51}
+$$
+
+The solver avoids forming the dense inverse in (51). It predicts velocity with (49), then approximates the velocity response with the diagonal or row-sum mobility. Let $\mathbf{B}$ map oriented internal flows to outward cell sums, with one +1 and one −1 per face column. Equations (40)–(41) produce the sparse pressure system
+
+$$
+\mathbf{L}_p\mathbf{p}'=-\mathbf{B}\mathbf{F}^{*}. \tag{52}
+$$
+
+$$
+\mathbf{L}_p=\mathbf{B}\operatorname{diag}(c_f)\mathbf{B}^{T}. \tag{53}
+$$
+
+Each face adds $c_f$ to both diagonals and $-c_f$ to both cross entries. Thus (46) also describes pressure with weights (41) and (45). For positive mobilities the pressure matrix is symmetric positive semidefinite with a constant null mode. The pressure gauge removes that ambiguity. After solving (52), the shared flow becomes
+
+$$
+\mathbf{F}=\mathbf{F}^{*}+\operatorname{diag}(c_f)\mathbf{B}^{T}\mathbf{p}'. \tag{54}
+$$
+
+Multiplying (54) by $\mathbf{B}$ recovers zero imbalance to the accuracy of (52). This identity explains why the face correction and pressure matrix must use exactly the same conductance.
+
+#### Linear algebra in each sweep
+
+| Equation | Solver | Computational operation |
+|---|---|---|
+| (49), CPU LU | SciPy SuperLU | Permute and factor the sparse matrix, then substitute both velocity columns with one factorization for one worker. Two LU workers factor independently. |
+| (49), CPU BiCGSTAB | OpenMP C++ | Apply the five diagonals directly to interleaved velocity pairs. Jacobi preconditioning divides by the relaxed diagonal. Independent component recurrences share stencil data. Python verifies the sparse residual. |
+| (52), direct | Sparse LU | Remove the gauge row and column and solve the remaining system. Restore the zero increment at the first cell. |
+| (52), CPU multigrid | V-cycles | Smooth by weighted Jacobi, restrict the defect, solve a pinned coarse problem and prolong the correction. Recheck the full continuity equation. |
+| (52), Metal | Mixed precision CG | Remove the constant mode, solve on the GPU and refine using the double-precision residual on CPU. |
+
+Advection generally makes (49) nonsymmetric. Conjugate gradients instead apply to the symmetric pressure operator on the mean-free subspace. A direct factorization costs memory for fill-in. BiCGSTAB trades that storage for repeated matrix-vector products and reductions. The pressure operator and its coefficients are shared by steady and physical-time calculations.
+
+### 2.5 Steady iteration and stopping criteria
 
 Each sweep assembles momentum from the corrected fluxes, predicts velocity, interpolates face flow, solves continuity for the pressure increment and corrects fields. The solver rebuilds the unrelaxed equations at the updated state. With `residual = "normalized_rms"`, take the root mean square across cells for each momentum defect and predicted divergence. Divide each by its own largest RMS over the first five sweeps, following the [STAR-CCM+ startup normalization convention](https://community.sw.siemens.com/s/article/What-is-the-difference-between-normalized-and-un-normalized-residuals-Which-one-should-I-be-using). During startup use the running peak. A zero reference uses unity. Convergence checks begin at sweep five. A value of 1e-4 represents a four-decade reduction from that equation's reference.
 
-With `residual = "max"`, use maximum absolute momentum defects divided by $\rho V U^2$ and maximum predicted flow imbalance divided by $\rho V U$. Both modes retain the maximum corrected cell divergence scaled by lid speed as a local conservation check. All four must fall below tolerance. The iteration count measures nonlinear convergence. Physical time integration lies outside this steady formulation.
+With `residual = "max"`, use maximum absolute momentum defects divided by $\rho V U^2$ and maximum predicted flow imbalance divided by $\rho V U$. Both modes retain the maximum corrected cell divergence scaled by lid speed as a local conservation check. All four must fall below tolerance. The iteration count measures nonlinear convergence. PISO checks the time-discrete equations in Section 3.
 
-## 3. Implementation and visualization
+## 3. Physical time integration with PISO
+
+To run a transient case, copy cavity.toml to transient.toml. Change the existing coupling under [numerics] to `coupling = "piso"`, use a separate output directory and set the initial velocities to zero for lid startup. Run `python run_cavity.py transient.toml`. SIMPLE and SIMPLEC ignore [time].
+
+```toml
+[time]
+method = "backward_euler"
+dt = 0.0005
+steps = 100
+cfl_limit = 0.8
+correctors = 2
+max_outer = 20
+inner_tolerance = 1e-9
+save_interval = 10
+```
+
+The [time package](cavity_core/time_stepping/piso.py) reuses the steady spatial assembly, gradients, momentum backends and flux projection. The physical timestep replaces steady diagonal relaxation. The numerics section still supplies the convection scheme and the corrected divergence tolerance. Steady residual normalization, relaxation and sweep limits apply to steady runs only. PISO advances the requested number of fixed steps. Reaching the final time establishes completion, even when the fluid is still evolving.
+
+### 3.1 Unsteady momentum balance
+
+Add local acceleration to (2) while retaining incompressibility (1),
+
+$$
+\rho\frac{\partial\mathbf{u}}{\partial t}+\rho(\mathbf{u}\cdot\nabla)\mathbf{u}
+=-\nabla p+\mu\nabla^2\mathbf{u}. \tag{55}
+$$
+
+The corresponding addition to the left side of the weak form (8) is
+
+$$
+\int_\Omega \rho\mathbf{w}\cdot\frac{\partial\mathbf{u}}{\partial t}\,dV. \tag{56}
+$$
+
+With fixed control volumes and constant density, integrating (56) with the cell weight adds the cell mass times the rate of change of velocity to (13). Write $\mathbf{Q}$ for the two velocity columns and $\mathbf{H}$ for the integrated wall source minus the assembled convection and diffusion operator applied to the state. This includes the explicit reconstruction term from (38). Let $\mathbf{G}$ return the two integrated pressure-gradient columns. At unit depth the cell mass is $M=\rho V$.
+
+$$
+M\frac{d\mathbf{Q}}{dt}=\mathbf{H}(\mathbf{Q},\mathbf{F})-\mathbf{G}p. \tag{57}
+$$
+
+The pressure enforces (12) at every stage. Define $h$ as the stage duration and $\mathbf{K}$ as the known force contribution. The common stage equation is
+
+$$
+\frac{M}{h}(\mathbf{Q}^{s}-\mathbf{Q}^n)=\mathbf{K}+\theta\mathbf{H}^{s}-\mathbf{G}\pi. \tag{58}
+$$
+
+The pressure $\pi$ enforces the stage constraint. It has units of Pa and is defined up to a constant. Here $n$ indicates an accepted physical state, not an inner correction. The projection solves for a stage pressure, so an exported pressure can represent an interval average even when the velocity is at the step endpoint.
+
+### 3.2 Five fixed-step formulas
+
+The following formulas define the force on the right of (58) before subtracting pressure. Every stage includes the pressure projection in Section 3.3.
+
+**Forward Euler** (`forward_euler`) evaluates all spatial terms at the old state. With $h=\Delta t$ and $\theta=0$ the update is first order.
+
+$$
+\mathbf{K}=\mathbf{H}^n. \tag{59}
+$$
+
+**Backward Euler** (`backward_euler`) uses $h=\Delta t$, zero known force and $\theta=1$. The new velocity and corrected transporting fluxes enter the spatial operator. The first-order implicit formula damps fast viscous modes.
+
+$$
+M(\mathbf{Q}^{n+1}-\mathbf{Q}^n)/\Delta t=\mathbf{H}^{n+1}-\mathbf{G}\pi. \tag{60}
+$$
+
+**Explicit midpoint Runge–Kutta** (`rk2`) first projects a half-step from the old state. Reassemble transport using the midpoint velocities and corrected face fluxes. The final stage starts from the original state, with $\theta=0$ for both stages.
+
+$$
+\mathbf{Q}^{n+1/2}=\mathbf{Q}^n+\frac{\Delta t}{2M}(\mathbf{H}^n-\mathbf{G}\pi_1). \tag{61}
+$$
+
+$$
+\mathbf{Q}^{n+1}=\mathbf{Q}^n+\frac{\Delta t}{M}(\mathbf{H}^{n+1/2}-\mathbf{G}\pi_2). \tag{62}
+$$
+
+**Second-order Adams–Bashforth** (`ab2`) integrates a linear extrapolation through the two most recent transport forces. One Forward Euler step supplies the missing startup history. Only one additional force array of shape (nx*ny, 2) is retained.
+
+$$
+\mathbf{K}=\frac32\mathbf{H}^n-\frac12\mathbf{H}^{n-1}. \tag{63}
+$$
+
+**Crank–Nicolson** (`crank_nicolson`) approximates the force integral by the trapezoidal rule with $\theta=1/2$. The old force stays frozen throughout the implicit corrections. Weak damping of stiff modes can produce temporal oscillations after an abrupt startup.
+
+$$
+M(\mathbf{Q}^{n+1}-\mathbf{Q}^n)/\Delta t
+=\frac{\mathbf{H}^n+\mathbf{H}^{n+1}}{2}-\mathbf{G}\pi. \tag{64}
+$$
+
+### 3.3 PISO predictor and neighbor corrections
+
+At each implicit pass freeze the current face flow and deferred terms. Write the resulting transport as a source minus the momentum matrix acting on velocity. The transient diagonal shifts the stencil (46),
+
+$$
+\mathbf{A}_t=\frac{M}{h}\mathbf{I}+\theta\mathbf{A}. \tag{65}
+$$
+
+$$
+\mathbf{A}_t\mathbf{Q}^*=\frac{M}{h}\mathbf{Q}^n+\mathbf{K}+\theta\mathbf{b}-\mathbf{G}\pi. \tag{66}
+$$
+
+Here the source excludes pressure. Explicit transport makes (65) diagonal and (66) reduces to a division. Implicit methods use the configured LU or BiCGSTAB solver. Define the integrated nonpressure force on the predictor,
+
+$$
+\mathbf{J}=\mathbf{K}+\theta(\mathbf{b}-\mathbf{A}\mathbf{Q}^*). \tag{67}
+$$
+
+For each internal face, retain the accepted normal flow and interpolate the change in velocity due to (67). The compact pressure gradient uses the physical stage duration. This preserves the temporal scaling of the face equation as the momentum coefficients change.
+
+$$
+F_f^*=F_f^n+\rho A_f\overline{\mathbf{J}/(M/h)}\cdot\mathbf{n}_f
+-h A_f\frac{\pi_N-\pi_P}{\delta_{PN}}. \tag{68}
+$$
+
+The first correction uses (52)–(54) with the following local response in (41),
+
+$$
+d_P=V/(\mathbf{A}_t)_{PP}. \tag{69}
+$$
+
+Apply (42) and (43) with full pressure increments. Let $\mathbf{D}$ denote the diagonal of (65) and $\delta\mathbf{Q}$ the last cell change. Neglecting the off-diagonal response in the first correction leaves a neighbor contribution. Subsequent PISO passes predict that contribution by
+
+$$
+\boldsymbol{\eta}=\mathbf{D}^{-1}(\mathbf{D}-\mathbf{A}_t)\delta\mathbf{Q}. \tag{70}
+$$
+
+Add the interpolated normal part of (70) times density and face area to the corrected flow. Solve (52) again and add the neighbor increment and pressure response to the cell velocity. The explicit operator gives zero in (70), so one projection per explicit stage suffices. The implicit predictor uses `correctors` projections per pass, including the first.
+
+For implicit methods repeat (65)–(70) with refreshed transport until both the maximum integrated momentum defect divided by $MU/h$ and the largest change in normal face speed divided by $U$ are below `inner_tolerance`. If `max_outer` is exhausted the run raises an error before saving that step. For a time refinement study tighten the inner tolerance until the differences between timesteps dominate algebraic error.
+
+### 3.4 Timestep selection and output
+
+The [preprocessor](cavity_core/LidDrivenCavity.py) checks the initial fields, including the lid even for a quiescent start. Interior normal mass flows and cell speeds give two estimates of the advective rate,
+
+$$
+R_c=\frac{\max(U,\max_P|u_P|)}{\Delta x}+\frac{\max_P |v_P|}{\Delta y}. \tag{71}
+$$
+
+$$
+R_f=\frac{\max |F_x|+\max |F_y|}{\rho V}. \tag{72}
+$$
+
+$$
+C=\Delta t\max(R_c,R_f). \tag{73}
+$$
+
+Backward Euler and Crank–Nicolson use a fixed advective CFL ceiling of 500 and ignore `time.cfl_limit`. Explicit schemes default to 1.0 and accept a lower ceiling. For explicit transport the corner cell sees two half-spacing wall diffusion terms. Its largest diffusive diagonal divided by cell mass supplies the additional rate
+
+$$
+R_\nu=3\frac{\mu}{\rho}\left(\frac{1}{\Delta x^2}+\frac{1}{\Delta y^2}\right). \tag{74}
+$$
+
+Forward Euler and midpoint RK2 require the following estimate, with a safety factor $s=1$. AB2 uses $s=2$ for its shorter negative-real stability interval.
+
+$$
+s\Delta t\left[\max(R_c,R_f)+R_\nu\right]\le C_{\mathrm{limit}}. \tag{75}
+$$
+
+The implicit methods retain the advective cap for time resolution and nonlinear convergence. The check repeats before each step, at the RK midpoint and before accepting the final state. A violation stops the fixed-step run with an estimated upper timestep. This is a screening bound. Explicit Euler with centered pure advection can amplify disturbances even at small Courant numbers. Use upwind for initial explicit studies and verify timestep independence for each reconstruction.
+
+Start a lid impulse with zero interior velocity. If supplied interior flows violate (12), the runner projects them onto the closed-cavity constraint before starting the clock and restores the configured initial pressure gauge. A uniform horizontal field in a sealed box can lose most of its speed under this projection.
+
+| Time key | Meaning |
+|---|---|
+| method | One of the five strings in Section 3.2 |
+| dt | Positive fixed physical step in seconds |
+| steps | Positive number of advances. Final time is steps times dt |
+| cfl_limit | Explicit only, (0, 1] with default 1.0. Implicit ceiling fixed at 500 |
+| correctors | At least two pressure passes per implicit predictor |
+| max_outer | Positive cap on nonlinear predictor passes per implicit step |
+| inner_tolerance | Positive normalized momentum and face-change threshold |
+| save_interval | Positive spacing between snapshots in steps. The final state is always included |
+
+### Transient animation
+
+PISO writes three looping GIFs under `animations/` in the case directory when `output.gif = true`. Steady SIMPLE and SIMPLEC skip animation. Set `gif_fps = 20` under `[output]` for 50 ms per frame. Every frame identifies the physical timestep number and elapsed simulation time in seconds.
+
+| File | Quantity |
+|---|---|
+| `velocity.gif` | Speed scaled by lid speed with velocity arrows |
+| `streamlines.gif` | Instantaneous velocity streamlines over speed |
+| `pressure.gif` | Gauge pressure scaled by density and squared lid speed, with a symmetric color range updated each frame |
+
+Speed uses a fixed range from zero to one. The solver renders directly into the GIF streams and retains the final PNGs and ParaView data.
+
+The animation follows `time.save_interval` and includes the last step. For example, 100 steps saved every 10 steps give 10 frames. Use a smaller interval if you want more frames. Playback accepts integer rates from 1 to 50 frames per second, rounded to GIF timing precision. With no explicit GIF flag, the animation follows `output.plots`. Steady runs skip animation.
+
+PISO prints each accepted step to the terminal and log. In history.csv, `compute_s` measures the last step through the conservation checks and `step_wall_s` includes scheduled snapshot and GIF encoding time. The output interval controls steady reporting only.
+
+Open flow.pvd in ParaView for physical-time animation. history.csv stores step, seconds, end-of-step advective CFL, outer passes, maximum corrected divergence and kinetic energy per depth.  Numerical snapshots use the save interval. Final contours and CSV profiles use the last accepted state. The steady Ghia overlay is suppressed in transient runs.
+
+### 3.5 Temporal verification
+
+Run `python -m unittest test_time`. On the same 8 × 6 mesh at Re 10, compare the combined velocity vector at 0.08 s using 16, 32 and 64 steps. Define the observed temporal order by
+
+$$
+p_t=\log_2\left(\frac{\Vert\mathbf{Q}_{16}-\mathbf{Q}_{32}\Vert_2}{\Vert\mathbf{Q}_{32}-\mathbf{Q}_{64}\Vert_2}\right). \tag{76}
+$$
+
+An independent test replaces spatial transport by linear drag on a discrete divergence-free vortex and compares against exponential decay at the same final time.
+
+The measured cavity velocity orders were 1.028 for Forward Euler, 0.974 for Backward Euler, 2.057 for midpoint RK2, 2.031 for AB2 and 2.001 for Crank–Nicolson. This fixed-grid check isolates time refinement. Pressure order and spatial error require separate studies.
+
+## 4. Implementation and visualization
 
 The [workflow class](cavity_core/LidDrivenCavity.py) coordinates the case. The [grid](cavity_core/grid.py) holds cell arrays of shape (nx, ny) and oriented face arrays of shape (nx+1, ny) and (nx, ny+1). The sparse row index is $i n_y+j$. [Operators](cavity_core/operators.py) assemble transport and wall terms. [SIMPLE](cavity_core/simple.py) calls [linear solves](cavity_core/linear.py) and the optional [Metal kernel](cavity_core/metal.py). [Output](cavity_core/output.py) converts fields to x-fastest VTK ordering.
 
@@ -428,7 +716,7 @@ Open **results/solution.vtu** in ParaView, click Apply, press R and select Surfa
 
 The terminal and dated text log show settings, residuals, elapsed time and paths. history.csv records every iteration. u.csv gives the vertical centerline at x=0.5 and v.csv the horizontal centerline at y=0.5. Linear interpolation handles even meshes. Wall endpoints use prescribed velocities.
 
-## 4. Numerical verification
+## 5. Numerical verification
 
 ### Reconstruction comparison
 
