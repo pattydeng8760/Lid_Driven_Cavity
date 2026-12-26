@@ -1,21 +1,30 @@
 [mesh]
-nx = 1024
-ny = 1024
+nx = 256
+ny = 256
 [fluid]
-re = 500
+density = 1.0 # kg/m^3
+dynamic_viscosity = 0.002 # Pa s
 [walls]
-lid = 1.0
+lid_velocity = 1.0 # m/s
+[initial]
+u = 2.0
+v = 0.0
+p = 0.0
+
 [numerics]
 residual = "normalized_rms" # normalized_rms or max
 coupling = "simplec" # simple or simplec
-convection = "central" # upwind or central
+convection = "muscl" # upwind, central, linear_upwind, muscl, quick, limited_quick, tvd
 velocity_relaxation = 0.7
 pressure_relaxation = 0.3
 tolerance = 1e-3
-max_iterations = 1000
+max_iterations = 2000
+
 [output]
+plots = true
+# reference = "reference.csv"
 directory = "results"
-interval = 100
+interval = 20
 
 [compute]
 device = "cpu" # "gpu" for Metal pressure correction

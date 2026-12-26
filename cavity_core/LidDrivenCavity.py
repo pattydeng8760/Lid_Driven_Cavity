@@ -2,6 +2,8 @@ import csv
 import time
 from pathlib import Path
 import numpy as np
+from .validation import validate
+from .post import reference_profiles, plot_case
 from .grid import Mesh, Fields
 from .simple import solve
 from .output import write_vtu, profiles
@@ -23,13 +25,42 @@ class LidDrivenCavity:
         None. Stores the configuration on this instance.
         """
         # Read the physical case and collect solver controls.
+        validate(case)
         self.case = case
-        self.lid = case['walls']['lid']
-        self.re = case['fluid']['re']
+        self.lid = case['walls']['lid_velocity']
+        self.rho = case['fluid']['density']
+        self.mu = case['fluid']['dynamic_viscosity']
+        self.re = self.rho*self.lid/self.mu  # Unit width [m]
         self.settings = case['numerics']
         # Configure result paths and progress reporting.
         self.directory = Path(case['output']['directory'])
         self.interval = case['output']['interval']
+
+    def pre_process(self):
+        """
+        Validate the case and prescribe the initial cell and face data.
+
+        Parameters:
+        -----------
+        self.case : dict
+            TOML controls including optional uniform u, v and p.
+
+        Returns:
+        --------
+        None. Initializes cell fields (nx, ny) and both shared face arrays.
+        """
+        validate(self.case)
+        initial = self.case.get('initial', {})
+        self.reference = reference_profiles(self.re, self.case['output'].get('reference'))
+        self.prepare_grid()
+
+        # Initialize interior normal flows per unit depth. Walls remain impermeable.
+        f = self.fields
+        for key in ('u','v','p'):
+            getattr(f,key).fill(initial.get(key,0.0))
+        f.fx[1:-1] = self.rho*f.u[:-1]*self.mesh.dy
+        f.fy[:,1:-1] = self.rho*f.v[:,:-1]*self.mesh.dx
+        self.log.info('----> Initial u=%g, v=%g, p=%g', f.u[0,0],f.v[0,0],f.p[0,0])
 
     def prepare_grid(self):
         """
@@ -127,7 +158,7 @@ class LidDrivenCavity:
         with (self.directory/'history.csv').open('w', buffering=1) as stream:
             self.writer = csv.writer(stream)
             self.writer.writerow(['iteration','u','v','predicted_div','corrected_div','seconds'])
-            self.converged = solve(self.mesh, self.fields, self.re, self.lid, self.settings, self.record, self.case.get('compute'))
+            self.converged = solve(self.mesh, self.fields, self.mu, self.lid, self.settings, self.record, self.case.get('compute'), rho=self.rho)
         # Distinguish the tolerance exit from a capped run.
         if self.converged:
             self.log.info('----> SIMPLE converged')
@@ -149,13 +180,34 @@ class LidDrivenCavity:
         None. Writes one VTU file and two coordinate/velocity CSV files.
         """
         path = self.directory/'solution.vtu'
-        write_vtu(path, self.mesh, self.fields, self.lid)
+        write_vtu(path, self.mesh, self.fields, self.lid, self.rho)
         self.log.info('----> Saved %s', path)
         # Write the centerline coordinates alongside their velocity components.
         for name, data in zip(['u','v'], profiles(self.mesh,self.fields,self.lid)):
             np.savetxt(self.directory/f'{name}.csv', np.column_stack(data), delimiter=',',
                        header='coordinate,velocity', comments='')
         self.log.info('----> Saved history.csv, u.csv and v.csv in %s', self.directory)
+
+    def post_process(self):
+        """
+        Export the final sweep and render flow diagnostics.
+
+        Parameters:
+        -----------
+        self.fields : Fields
+            Corrected cell arrays (nx, ny) and shared face flows.
+
+        Returns:
+        --------
+        None. Saves numerical data and optional PNG figures.
+        """
+        self.save_results()
+        if self.case['output'].get('plots',True):
+            if not self.reference:
+                self.log.info('----> No reference at Re=%g. Plotting computed profiles only.', self.re)
+            plot_case(self.directory,self.mesh,self.fields,self.lid,self.re,
+                      self.reference,self.converged,self.rho)
+            self.log.info('----> Saved contours, streamlines, vectors and centerlines in %s', self.directory)
 
     def main(self):
         """
@@ -175,9 +227,9 @@ class LidDrivenCavity:
         with setup_logging(self.directory, self.case) as self.log:
             self.log.info('Steady lid-driven cavity'.center(80, '.'))
             # Prepare, solve and export within one logging session.
-            self.prepare_grid()
+            self.pre_process()
             self.log_settings()
             self.run_simple()
-            self.save_results()
+            self.post_process()
             self.log.info('The total compute time is %.3f s', time.perf_counter()-self.start)
         return self.fields

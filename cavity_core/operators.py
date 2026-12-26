@@ -73,7 +73,7 @@ def wall_terms(m, mu, lid):
     m : Mesh
         unit square with (nx, ny) cells
     mu : float
-        dynamic viscosity for unit density
+        dynamic viscosity [Pa s]
     lid : float
         upper wall speed in the positive x direction
 
@@ -101,7 +101,7 @@ def momentum(m, f, mu, lid, scheme="upwind"):
     f : Fields
         cell u, v, p (nx, ny) and oriented face fluxes (nx+1, ny), (nx, ny+1)
     mu : float
-        dynamic viscosity for unit density
+        dynamic viscosity [Pa s]
     lid : float
         upper wall speed in the positive x direction
     scheme : str

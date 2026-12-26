@@ -57,7 +57,7 @@ class CavityTests(unittest.TestCase):
         settings.update(residual="max", tolerance=1e-4, max_iterations=1000)
         m = Mesh(40,40)
         f = Fields(m)
-        solve(m,f,100,1,settings,lambda *args: None)
+        solve(m,f,.01,1,settings,lambda *args: None)
         u,v = profiles(m,f,1)
         # Sample the two Ghia profiles at their respective published coordinates.
         for profile, coords, ref in [
@@ -132,6 +132,8 @@ class CavityTests(unittest.TestCase):
         # Isolate the short run from the main simulation results.
         with tempfile.TemporaryDirectory() as directory:
             case['mesh'] = dict(nx=6, ny=8)
+            case["fluid"] = dict(density=1., dynamic_viscosity=.01)
+            case["initial"] = dict(u=0., v=0., p=0.)
             case['compute'] = dict(device='cpu', cores=1)
             case['numerics']['max_iterations'] = 2
             case['output']['directory'] = directory
@@ -182,11 +184,11 @@ class CavityTests(unittest.TestCase):
         mesh = Mesh(16,16)
         # Generate the direct LU reference with the same coupling and convection.
         reference = Fields(mesh)
-        self.assertTrue(solve(mesh,reference,100,1,settings,lambda *args: None))
+        self.assertTrue(solve(mesh,reference,.01,1,settings,lambda *args: None))
         # Compare all corrected fields when the native library is available.
         if Path('cavity_core/stencil.so').exists():
             flow = Fields(mesh)
-            self.assertTrue(solve(mesh,flow,100,1,settings,lambda *args: None,
+            self.assertTrue(solve(mesh,flow,.01,1,settings,lambda *args: None,
                                   dict(momentum='bicgstab',cores=4,pressure='multigrid')))
             for key in ('u','v','p','fx','fy'):
                 np.testing.assert_allclose(getattr(flow,key),getattr(reference,key),atol=1e-8)
@@ -215,3 +217,148 @@ class CavityTests(unittest.TestCase):
         old[0,0] += 2e-10
         velocity = stencil_predictor(eye(1024,format='csr'),rhs,old,32,2)
         self.assertLessEqual(abs(velocity-rhs).max(),1e-10)
+
+    def test_reconstruction(self):
+        """
+        Verify flow reversal, wall reflection, quadratic weights and bounded slopes.
+
+        Parameters:
+        -----------
+        None. Uses a 6 x 4 linear field and three scalar slope pairs.
+
+        Returns:
+        --------
+        None. Compares reconstructed face flows with analytical values.
+        """
+        from cavity_core.convection import schemes, face_correction, quick
+        q = np.broadcast_to((np.arange(6)+.5)[:,None],(6,4))
+        flux = np.tile([1.,-1.,1.,-1.],(5,1))
+        for name in schemes:
+            # Half a cell of extrapolation cancels the sign of the oriented flux.
+            np.testing.assert_allclose(face_correction(q,flux,0,0,6,name),.5)
+            np.testing.assert_allclose(face_correction(q.T,flux.T,1,0,6,name),.5)
+            np.testing.assert_allclose(face_correction(q*0,flux,0,0,0,name),0)
+
+        # For q=x² centered at U the exact midpoint value is 1/4.
+        self.assertEqual(quick(-1.,1.),.25)
+        for name in ('muscl','limited_quick','tvd'):
+            delta = schemes[name](np.array([1.,-1.,0.]),np.array([.1,1.,1.]))
+            self.assertTrue(0 <= delta[0] <= .1)
+            np.testing.assert_equal(delta[1:],0)
+
+    def test_conservative_sources(self):
+        """
+        Check cancellation of deferred momentum transport on a rectangular mesh.
+
+        Parameters:
+        -----------
+        None. Uses randomly signed face fluxes on 6 x 8 cells.
+
+        Returns:
+        --------
+        None. Both integrated source differences must sum to roundoff.
+        """
+        from cavity_core.simple import equations, schemes
+        m = Mesh(6,8)
+        f = Fields(m)
+        rng = np.random.default_rng(12)
+        for data in (f.u,f.v,f.fx[1:-1],f.fy[:,1:-1]):
+            data[:] = rng.normal(size=data.shape)
+        a,b = equations(m,f,.01,1,'upwind')
+        for scheme in schemes:
+            operator,source = equations(m,f,.01,1,scheme)
+            self.assertEqual((a-operator).nnz,0)
+            np.testing.assert_allclose((source-b).sum(axis=0),0,atol=1e-13)
+            self.assertGreater(abs(source-b).max(),0)
+
+    def test_initial_state(self):
+        """
+        Check nonzero initialization and early rejection of invalid controls.
+
+        Parameters:
+        -----------
+        None. Reads the case and overrides mesh and initial values in memory.
+
+        Returns:
+        --------
+        None. Checks velocity, pressure and shared face arrays.
+        """
+        from cavity_core import LidDrivenCavity
+        import logging
+        with open('cavity.toml','rb') as stream:
+            case = tomllib.load(stream)
+        case.update(mesh=dict(nx=6,ny=8),initial=dict(u=.5,v=-.25,p=3.))
+        runner = LidDrivenCavity(case)
+        runner.log = logging.getLogger('test')
+        runner.pre_process()
+        f = runner.fields
+        np.testing.assert_allclose(f.p,3.)
+        np.testing.assert_allclose(f.fx[1:-1],.5/8)
+        np.testing.assert_allclose(f.fy[:,1:-1],-.25/6)
+        self.assertEqual(abs(f.fx[[0,-1]]).max()+abs(f.fy[:,[0,-1]]).max(),0)
+        case['output']['interval'] = 0
+        with self.assertRaisesRegex(ValueError,'interval'):
+            LidDrivenCavity(case)
+
+    def test_reference_plots(self):
+        """
+        Verify rectangular plot exports and Reynolds-specific profile matching.
+
+        Parameters:
+        -----------
+        None. Supplies two scaled reference velocities on a 7 x 5 grid.
+
+        Returns:
+        --------
+        None. Checks the six PNG signatures and the two signed differences.
+        """
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from cavity_core.post import reference_profiles, plot_case
+        mesh = Mesh(7,5)
+        fields = Fields(mesh)
+        fields.u.fill(.5)
+        fields.v.fill(-.25)
+        self.assertFalse(reference_profiles(500))
+
+        # Sample the center using a non-unit lid speed to check normalization.
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            path = directory/'reference.csv'
+            path.write_text('re,component,coordinate,velocity\n500,u,.5,.25\n500,v,.5,-.125\n')
+            plot_case(directory,mesh,fields,2,500,reference_profiles(500,path),False)
+            for name in ('pressure','u','v','streamlines','vectors','centerlines'):
+                self.assertTrue((directory/f'{name}.png').read_bytes().startswith(b'\x89PNG'))
+            np.testing.assert_allclose(np.loadtxt(directory/'comparison.csv',delimiter=',',
+                                                  skiprows=1,usecols=4),0)
+
+    def test_dimensional_similarity(self):
+        """
+        Verify similarity of momentum, pressure and face flow at fixed Re.
+
+        Parameters:
+        -----------
+        None. Scale density by three and speed by two on a 10 x 12 grid.
+
+        Returns:
+        --------
+        None. Compare both velocities, pressure, face flows and residuals.
+        """
+        with open('cavity.toml','rb') as stream:
+            settings = tomllib.load(stream)['numerics']
+        m = Mesh(10,12)
+        settings.update(max_iterations=1000,tolerance=1e-6,convection='muscl',
+                        coupling='simplec',residual='max')
+        histories = []
+        fields = []
+        for rho, speed in [(1.,1.),(3.,2.)]:
+            # Match Re = 100 on the unit square by scaling dynamic viscosity.
+            f = Fields(m)
+            history = []
+            self.assertTrue(solve(m,f,rho*speed/100,speed,settings,
+                                  lambda *row: history.append(row),rho=rho))
+            histories.append(history)
+            fields.append(f)
+        np.testing.assert_allclose(histories[0], histories[1],atol=1e-11)
+        for key, scale in [('u',2),('v',2),('p',12),('fx',6),('fy',6)]:
+            np.testing.assert_allclose(getattr(fields[1],key),scale*getattr(fields[0],key),atol=1e-11)

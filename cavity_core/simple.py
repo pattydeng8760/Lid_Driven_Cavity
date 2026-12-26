@@ -1,6 +1,7 @@
 import numpy as np
 from scipy.sparse import diags
 from . import linear
+from .convection import schemes, face_correction
 from .operators import balance, gradient, matrix, momentum
 
 
@@ -22,7 +23,7 @@ def average(a, axis):
     return (a[:-1]+a[1:])/2 if axis == 0 else (a[:,:-1]+a[:,1:])/2
 
 
-def correct(m, f, d, alpha, device="cpu", mobility=None, rms=False):
+def correct(m, f, d, alpha, device="cpu", mobility=None, rms=False,rho=1.0):
     """
     Enforce cell continuity using the momentum-interpolated face fluxes.
 
@@ -44,19 +45,22 @@ def correct(m, f, d, alpha, device="cpu", mobility=None, rms=False):
     rms : bool
         Select RMS instead of maximum for the predicted imbalance.
 
+    rho : float
+        Constant density [kg/m³].
+
     Returns:
     --------
-    Scalar predicted predicted flux imbalance per volume. Updates u, v, p and face flows in place.
+    Scalar predicted flux imbalance per volume. Updates u, v, p and face flows in place.
     """
     gx, gy = gradient(f.p,m)
     mobility = d if mobility is None else mobility
     # Scale interpolated mobility by face area over center distance.
-    x = average(mobility,0)*m.dy/m.dx
-    y = average(mobility,1)*m.dx/m.dy
+    x = rho*average(mobility,0)*m.dy/m.dx
+    y = rho*average(mobility,1)*m.dx/m.dy
     fx, fy = f.fx[1:-1], f.fy[:,1:-1]
     # Reconstruct interior normal fluxes while preserving impermeable walls.
-    fx[:] = average(f.u+d*gx,0)*m.dy - x*np.diff(f.p,axis=0)
-    fy[:] = average(f.v+d*gy,1)*m.dx - y*np.diff(f.p,axis=1)
+    fx[:] = rho*average(f.u+d*gx,0)*m.dy - x*np.diff(f.p,axis=0)
+    fy[:] = rho*average(f.v+d*gy,1)*m.dx - y*np.diff(f.p,axis=1)
     # Use the negative predicted outflow as the pressure source.
     a = matrix(x,y)
     rhs = -balance(f.fx,f.fy).ravel()
@@ -75,7 +79,7 @@ def correct(m, f, d, alpha, device="cpu", mobility=None, rms=False):
     f.u -= mobility*px
     f.v -= mobility*py
     f.p += alpha*dp  # Relaxed pressure update
-    return (np.sqrt(np.mean(rhs**2)) if rms else abs(rhs).max())/m.volume
+    return (np.sqrt(np.mean(rhs**2)) if rms else abs(rhs).max())/(rho*m.volume)
 
 
 def equations(m,f,mu,lid,scheme):
@@ -89,7 +93,7 @@ def equations(m,f,mu,lid,scheme):
     f : Fields
         cell u, v, p (nx, ny) and oriented face fluxes (nx+1, ny), (nx, ny+1)
     mu : float
-        dynamic viscosity for unit density
+        dynamic viscosity for constant density
     lid : float
         upper wall speed in the positive x direction
     scheme : str
@@ -99,12 +103,24 @@ def equations(m,f,mu,lid,scheme):
     --------
     Sparse operator (N, N) and source (N, 2) ordered by u and v, N = nx*ny.
     """
-    a, source = momentum(m,f,mu,lid,scheme)
+    a, source = momentum(m,f,mu,lid,"upwind" if scheme in schemes else scheme)
     gx, gy = gradient(f.p,m)
-    return a, np.column_stack(((source-m.volume*gx).ravel(),(-m.volume*gy).ravel()))
+    rhs = np.column_stack(((source-m.volume*gx).ravel(),(-m.volume*gy).ravel()))
+    if scheme in schemes:
+        # Move the difference from implicit upwind to the source. Both
+        # adjacent cells see the same correction with opposite signs.
+        for component, q in enumerate((f.u,f.v)):
+            x = face_correction(q,f.fx[1:-1],0,0,0,scheme)
+            y = face_correction(q,f.fy[:,1:-1],1,0,lid if component == 0 else 0,scheme)
+            source_q = rhs[:,component].reshape(m.shape)
+            source_q[:-1] -= x
+            source_q[1:] += x
+            source_q[:,:-1] -= y
+            source_q[:,1:] += y
+    return a, rhs
 
 
-def solve(m,f,re,lid,settings,record,compute=None):
+def solve(m,f,mu,lid,settings,record,compute=None,rho=1.0):
     """
     Select the linear solvers and manage the CPU worker lifetime.
 
@@ -114,8 +130,8 @@ def solve(m,f,re,lid,settings,record,compute=None):
         unit square with (nx, ny) cells
     f : Fields
         cell u, v, p (nx, ny) and oriented face fluxes (nx+1, ny), (nx, ny+1)
-    re : float
-        Reynolds number based on cavity width and lid speed
+    mu : float
+        Dynamic viscosity [Pa s]
     lid : float
         upper wall speed in the positive x direction
     settings : dict
@@ -124,6 +140,9 @@ def solve(m,f,re,lid,settings,record,compute=None):
         accepts the sweep number and four scalar residuals
     compute : optional dict
         device, momentum, pressure and cores
+
+    rho : float
+        Uniform fluid density [kg/m³].
 
     Returns:
     --------
@@ -141,10 +160,10 @@ def solve(m,f,re,lid,settings,record,compute=None):
         raise ValueError("Multigrid requires CPU")
     # Reuse the LU worker pool across all SIMPLE sweeps.
     with linear.workers(dict(device=device,cores=cores if method=="lu" else 1)) as pool:
-        return iterations(m,f,re,lid,settings,record,pool,pressure if pressure=="multigrid" else device, cores if method=="bicgstab" else 0)
+        return iterations(m,f,mu,lid,settings,record,pool,pressure if pressure=="multigrid" else device, cores if method=="bicgstab" else 0,rho)
 
 
-def iterations(m,f,re,lid,settings,record,pool,device,threads):
+def iterations(m,f,mu,lid,settings,record,pool,device,threads,rho):
     """
     Iterate the steady SIMPLE or SIMPLEC equations to the residual tolerance.
 
@@ -154,8 +173,8 @@ def iterations(m,f,re,lid,settings,record,pool,device,threads):
         unit square with (nx, ny) cells
     f : Fields
         cell u, v, p (nx, ny) and oriented face fluxes (nx+1, ny), (nx, ny+1)
-    re : float
-        Reynolds number based on cavity width and lid speed
+    mu : float
+        Dynamic viscosity [Pa s]
     lid : float
         upper wall speed in the positive x direction
     settings : dict
@@ -169,6 +188,9 @@ def iterations(m,f,re,lid,settings,record,pool,device,threads):
     threads : int
         OpenMP thread count or zero for LU
 
+    rho : float
+        Uniform fluid density [kg/m³].
+
     Returns:
     --------
     bool, True on convergence and False at the iteration limit. Updates f in place.
@@ -180,15 +202,15 @@ def iterations(m,f,re,lid,settings,record,pool,device,threads):
     alpha = settings['velocity_relaxation']
     beta = settings['pressure_relaxation']
     tol = settings['tolerance']
-    if not (re > 0 and lid > 0 and 0 < alpha <= 1 and 0 < beta <= 1 and tol > 0):
-        raise ValueError("Check Re, lid speed, relaxation and tolerance")
-    # Set viscosity from the unit cavity width and density.
+    if not (rho > 0 and mu > 0 and lid > 0 and 0 < alpha <= 1 and 0 < beta <= 1 and tol > 0):
+        raise ValueError("Check density, viscosity, lid speed, relaxation and tolerance")
+    # Select the outer residual norm.
     mode = settings.get('residual', 'max')
     if mode not in ('max', 'normalized_rms'):
         raise ValueError('Choose max or normalized_rms')
     rms = mode == 'normalized_rms'
     reference = np.zeros(3)  # Independent startup peaks for u, v and predicted continuity
-    mu = lid/re  # L = rho = 1
+
     a,b = equations(m,f,mu,lid,scheme)
     for step in range(1,settings['max_iterations']+1):
         # Relax the momentum diagonal and preserve the fixed point in the source.
@@ -212,21 +234,21 @@ def iterations(m,f,re,lid,settings,record,pool,device,threads):
                 raise ValueError("SIMPLEC needs positive row sums and velocity relaxation below one")
             mobility = m.volume/denominator
         # Reassemble the physical equations with the corrected advecting fluxes.
-        defect = correct(m,f,d,beta,device,mobility,rms)
+        defect = correct(m,f,d,beta,device,mobility,rms,rho)
         a,b = equations(m,f,mu,lid,scheme)
         velocity = np.column_stack((f.u.ravel(),f.v.ravel()))
         # Normalize the largest integrated defects by the cell volume and lid scales.
         error = a@velocity-b
-        residual = abs(error).max(axis=0)/(m.volume*lid**2)
+        residual = abs(error).max(axis=0)/(rho*m.volume*lid**2)
         if rms:
             # Freeze the reference after five sweeps. Keep corrected continuity
             # absolute because pressure correction already drives it to roundoff.
-            current = np.r_[np.sqrt(np.mean(error**2,axis=0))/(m.volume*lid**2), defect/lid]
+            current = np.r_[np.sqrt(np.mean(error**2,axis=0))/(rho*m.volume*lid**2), defect/lid]
             if step <= 5:
                 reference = np.maximum(reference,current)
             scaled = current / np.where(reference > 0, reference, 1.0)
             residual, defect = scaled[:2], scaled[2]*lid
-        metrics = [*residual,defect/lid,abs(balance(f.fx,f.fy)).max()/m.volume/lid]
+        metrics = [*residual,defect/lid,abs(balance(f.fx,f.fy)).max()/(rho*m.volume*lid)]
         if not np.isfinite(metrics).all():
             raise FloatingPointError(step)
         # Check all four residuals after recording this sweep.

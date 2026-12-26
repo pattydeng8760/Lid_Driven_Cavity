@@ -30,7 +30,8 @@ def setup_logging(directory, case):
     stamp = datetime.now().strftime('%Y%m%d_%H%M')
     filename = (
         f"log_cavity_dx{1/grid['nx']:.10g}_dy{1/grid['ny']:.10g}"
-        f"_Re{case['fluid']['re']:g}_U{case['walls']['lid']:g}"
+        f"_Re{case['fluid']['density']*case['walls']['lid_velocity']/case['fluid']['dynamic_viscosity']:g}"
+        f"_U{case['walls']['lid_velocity']:g}_rho{case['fluid']['density']:g}"
         f"_{numerics.get('coupling', 'simple')}_{numerics.get('convection', 'upwind')}"
         f"_{device}_{compute.get('momentum', 'lu')}_{pressure}"
         f"_cores{compute.get('cores', 1)}_tol{numerics['tolerance']:g}_{stamp}.txt"

@@ -2,7 +2,7 @@ import numpy as np
 from .operators import balance
 
 
-def diagnostics(m,f,lid):
+def diagnostics(m,f,lid,rho=1.0):
     """
     Compute out-of-plane vorticity and conservative velocity divergence.
 
@@ -15,6 +15,9 @@ def diagnostics(m,f,lid):
     lid : float
         upper wall speed in the positive x direction
 
+    rho : float
+        Uniform fluid density [kg/m³].
+
     Returns:
     --------
     Two arrays (nx, ny), vorticity and divergence in inverse time units.
@@ -26,10 +29,10 @@ def diagnostics(m,f,lid):
     uy[:,1:-1] = (f.u[:,1:]+f.u[:,:-1])/2
     uy[:,-1] = lid  # Top wall tangential speed
     omega = np.diff(vx,axis=0)/m.dx - np.diff(uy,axis=1)/m.dy
-    return omega, balance(f.fx,f.fy)/m.volume
+    return omega, balance(f.fx,f.fy)/(rho*m.volume)
 
 
-def write_vtu(path, m, f, lid):
+def write_vtu(path, m, f, lid, rho=1.0):
     """
     Write the unit square as counterclockwise VTK quadrilaterals.
 
@@ -44,11 +47,14 @@ def write_vtu(path, m, f, lid):
     lid : float
         upper wall speed in the positive x direction
 
+    rho : float
+        Uniform fluid density [kg/m³].
+
     Returns:
     --------
     None. Writes (nx+1)*(ny+1) nodes and nx*ny cells with four cell fields.
     """
-    omega, divergence = diagnostics(m,f,lid)
+    omega, divergence = diagnostics(m,f,lid,rho)
     # Generate corner coordinates in VTK point order.
     x, y = np.meshgrid(np.linspace(0,1,m.nx+1), np.linspace(0,1,m.ny+1))
     points = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size)))

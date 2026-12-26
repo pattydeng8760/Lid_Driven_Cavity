@@ -1,4 +1,4 @@
-"""Unit square, unit density. Cell arrays use [i,j] increasing right and up."""
+"""Unit square, mass flows per unit depth. Cell arrays use [i,j] increasing right and up."""
 from dataclasses import dataclass
 import numpy as np
 

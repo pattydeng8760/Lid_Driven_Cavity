@@ -11,12 +11,30 @@ Use Python 3.10 or newer with NumPy and SciPy. The runner reads TOML with tomli 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install numpy scipy "tomli; python_version < '3.11'"
+python -m pip install numpy scipy matplotlib "tomli; python_version < '3.11'"
 python -m cavity_core cavity.toml
 python -m unittest -v
 ```
 
 The equivalent script entry point is `python run_cavity.py cavity.toml`. Copy [cavity.toml](cavity.toml) to set up another run. Output directories resolve from the working directory. Choose a separate directory for each case because the CSV and VTU files are replaced on successful runs.
+
+## Case workflow
+
+The [case class](cavity_core/LidDrivenCavity.py) calls three stages in sequence.
+
+1. `pre_process()` checks the controls, loads reference samples and initializes the mesh. The optional `[initial]` section accepts uniform `u`, `v` and `p` in m/s, m/s and Pa, each defaulting to zero. Nonzero velocities seed interior flows as $\rho u_0\Delta y$ and $\rho v_0\Delta x$. The prescribed normal wall flow stays zero. Initial flow can therefore have a local continuity defect. The pressure increment at the first cell is zero, so the initial pressure sets the gauge.
+2. `run_simple()` advances the selected steady equations. The recorded residuals include the updated convection correction at each sweep.
+3. `post_process()` exports the fields and profiles. Set `plots = true` in `[output]` to generate pressure.png, u.png, v.png, streamlines.png, vectors.png and centerlines.png with Matplotlib. Both overlays use speed as the background. The streamlines follow interpolated cell velocities. The solver uses shared face fluxes for conservation. Runs reaching the iteration cap carry an unconverged label.
+
+The built-in comparison covers five interior samples per component at Re 100. For other Reynolds numbers the plot shows computed curves only unless you supply `reference = "reference.csv"` under `[output]`. Paths resolve from the working directory. Supply both components for the exact case Reynolds number. For example, these two Re 100 rows illustrate the format.
+
+```csv
+re,component,coordinate,velocity
+100,u,0.5,-0.20581
+100,v,0.5,0.05454
+```
+
+Use $y/L$ for the vertical cut of $u/U$ and $x/L$ for the horizontal cut of $v/U$. The comparison.csv file records the interpolated prediction, reference and signed difference at every matched station. Use a separate directory per case to keep comparisons distinct. The supplied Re 500 case requires its own reference data.
 
 ## Configuration reference
 
@@ -24,12 +42,13 @@ Use lowercase strings exactly as shown. Each example matches the supplied [cavit
 
 | Section | Key | Example | Default | Allowed values and effect |
 |---|---|---|---|---|
-| mesh | `nx` | 100 | Required | Integer ≥ 3, cells along x |
-| mesh | `ny` | 100 | Required | Integer ≥ 3, cells along y |
-| fluid | `re` | 100 | Required | Positive Reynolds number based on lid speed and width |
-| walls | `lid` | 1.0 | Required | Positive horizontal lid speed. The other walls are stationary |
+| mesh | `nx` | 256 | Required | Integer ≥ 3, cells along x |
+| mesh | `ny` | 256 | Required | Integer ≥ 3, cells along y |
+| fluid | `density` | 1.0 | Required | Positive density [kg/m³] |
+| fluid | `dynamic_viscosity` | 0.002 | Required | Positive dynamic viscosity [Pa·s] |
+| walls | `lid_velocity` | 1.0 | Required | Positive horizontal lid speed [m/s]. The other walls are stationary |
 | numerics | `coupling` | `"simple"` | `"simple"` | `"simple"` or `"simplec"` |
-| numerics | `convection` | `"upwind"` | `"upwind"` | `"upwind"` for first-order upwind or `"central"` for second-order central differencing |
+| numerics | `convection` | `"central"` | `"upwind"` | `upwind`, `central`, `linear_upwind`, `muscl`, `quick`, `limited_quick`, `tvd` |
 | numerics | `velocity_relaxation` | 0.7 | Required | SIMPLE accepts (0, 1]. SIMPLEC requires (0, 1) and positive relaxed row sums |
 | numerics | `pressure_relaxation` | 0.3 | Required | (0, 1] for either coupling |
 | numerics | `residual` | `"normalized_rms"` | `"max"` | Startup-normalized RMS or absolute scaled maximum |
@@ -73,76 +92,333 @@ For the 40² Re 100 case a single timing gave 3.01 s with one worker and 3.37 s 
 
 ## 1. Governing equations and boundary conditions
 
-Let $L$ denote the cavity width, $U$ the lid speed, $\rho$ the constant density and $\nu$ the kinematic viscosity. In units of $L$, $U$ and $\rho U^2$, the steady incompressible Navier–Stokes equations for velocity $\mathbf{u}=(u,v)$ and pressure $p$ are
+### 1.1 Dimensional formulation
+
+The square has width $L=1$ m and unit depth. The fluid is Newtonian with constant density $\rho$ and dynamic viscosity $\mu$. Let $\mathbf{u}=(u,v)$ denote velocity and $p$ gauge pressure. With no body force, steady mass conservation and momentum balance are
 
 $$
-\nabla\cdot\mathbf{u}=0,\qquad
-(\mathbf{u}\cdot\nabla)\mathbf{u}
-=-\nabla p+\frac{1}{Re}\nabla^2\mathbf{u},
-\qquad Re=\frac{UL}{\nu}.
+\nabla\cdot\mathbf{u}=0. \tag{1}
 $$
 
-Applying continuity gives the conservative form $\nabla\cdot(\mathbf{u}\mathbf{u})$ of the convective term. The components of the momentum flux tensor $\mathbf{u}\mathbf{u}$ are $u_i u_j$.
+$$
+\rho(\mathbf{u}\cdot\nabla)\mathbf{u}=-\nabla p+\mu\nabla^2\mathbf{u}. \tag{2}
+$$
 
-The implementation retains the configured speed, sets $L=\rho=1$ and uses $\mu=U/Re$. Divide exported velocities by $U$ and pressure by $U^2$ for benchmark comparisons. The upper face has $(u,v)=(U,0)$ and every other wall has $(0,0)$. All normal wall fluxes vanish. The two faces adjoining each upper corner impose their own tangential data. The discontinuity produces singular corner gradients. Initial velocities, fluxes and pressure are zero.
+Using (1) in (2) gives the conservative form used for integration. The components of the convective tensor $\rho\mathbf{u}\mathbf{u}$ are $\rho u_i u_j$.
+
+$$
+\nabla\cdot(\rho\mathbf{u}\mathbf{u})+\nabla p-\nabla\cdot(\mu\nabla\mathbf{u})=\mathbf{0}. \tag{3}
+$$
+
+The lid translates to the right at speed $U$. Each wall face receives its own velocity, including the two faces adjoining each upper corner.
+
+$$
+\mathbf{u}(x,L)=(U,0),\qquad 0<x<L. \tag{4}
+$$
+
+$$
+\mathbf{u}=\mathbf{0}\quad\text{on the bottom and side walls}. \tag{5}
+$$
+
+The discontinuous tangential velocity at the lid ends creates singular corner gradients. The first cell sets the pressure gauge. Only pressure differences enter momentum.
+
+The solver reads density in kg/m³, dynamic viscosity in Pa·s and lid velocity in m/s. It derives the Reynolds number for reporting and reference selection,
+
+$$
+Re=\frac{\rho U L}{\mu}. \tag{6}
+$$
+
+For example, density 1, lid velocity 1 and viscosity 0.002 give Re 500. The initial cell velocity can differ from the prescribed wall velocity. VTU stores dimensional fields. For similarity comparisons, scale velocity by $U$ and gauge pressure by $\rho U^2$.
+
+### 1.2 Weak form
+
+Let $\Omega$ be the fluid domain with outward unit normal $\mathbf{n}$. Multiply (1) by a scalar test function $s$ and (3) by a vector test function $\mathbf{w}$. For prescribed velocity, take $\mathbf{w}$ to vanish on the walls. Integrating continuity gives
+
+$$
+\int_\Omega s\,\nabla\cdot\mathbf{u}\,dV=0. \tag{7}
+$$
+
+Integrating each momentum term by parts and using the zero test trace gives
+
+$$
+\int_\Omega \mu\nabla\mathbf{u}:\nabla\mathbf{w}\,dV
+-\int_\Omega \rho(\mathbf{u}\mathbf{u}):\nabla\mathbf{w}\,dV
+-\int_\Omega p\,\nabla\cdot\mathbf{w}\,dV=0. \tag{8}
+$$
+
+The double contraction sums products of corresponding tensor entries. For example, the convective integrand is $\rho u_i u_j\partial w_i/\partial x_j$ with repeated indices summed. Equation (8) is the formal velocity–pressure weak statement. For the discontinuous lid, one may first smooth the endpoint data and take the sharp-lid limit away from the corners.
+
+### 1.3 From weak balance to control volumes
+
+For finite volumes, integrate (1) and (3) over each cell before discarding boundary terms. Equivalently, use a cell indicator as a weight in the integral balance, interpreted through its jump at the cell boundary. For a constant vector test direction inside the cell, the derivative contributions reduce to the face fluxes. Interior cell boundaries retain their surface terms even though the external test trace in (8) vanished.
+
+$$
+\int_{\partial V_P}\rho\mathbf{u}\cdot\mathbf{n}\,dA=0. \tag{9}
+$$
+
+$$
+\int_{\partial V_P}\rho\mathbf{u}(\mathbf{u}\cdot\mathbf{n})\,dA
+= -\int_{\partial V_P}p\mathbf{n}\,dA
++\int_{\partial V_P}\mu(\nabla\mathbf{u})\mathbf{n}\,dA. \tag{10}
+$$
 
 ## 2. Finite-volume discretization
 
-For cell $P=(i,j)$ of volume $V=\Delta x\Delta y$ per unit depth, integration and the divergence theorem give the balance for either velocity component $q$,
+The cell $P=(i,j)$ has volume $V=\Delta x\Delta y$ per unit depth. On the unit square the x-normal face area is $\Delta y$ and the y-normal area is $\Delta x$. Define the outward integrated mass flow by midpoint quadrature,
 
 $$
-\sum_f F_f q_f=\sum_f \mu A_f (\nabla q)_f\cdot\mathbf{n}_f - V(\nabla p)_{q,P},
-\qquad \sum_f F_f=0.
+F_f=\rho A_f\mathbf{u}_f\cdot\mathbf{n}_f. \tag{11}
 $$
 
-Here $F_f$ is outward mass flow per unit depth. Each shared face stores one flux in the positive coordinate direction. The cell sum is east minus west plus north minus south. This convention cancels internal transport exactly between adjacent cells.
-
-### 2.1 Momentum coefficients
-
-For an interior face between $P$ and $N$, define $D_f=\mu A_f/\delta_{PN}$. Centered diffusion and first-order upwind convection give
+Equation (9) then gives the discrete continuity equation. The stored flows point toward increasing coordinates.
 
 $$
-a_N=D_f+\max(-F_f,0),\qquad
-a_P=\sum_{f\,\mathrm{internal}}(a_N+F_f)+\sum_{w}D_w,
-\qquad D_w=\frac{2\mu A_w}{\Delta n}.
+\sum_f F_f=F_e-F_w+F_n-F_s=0. \tag{12}
 $$
 
-The wall lies half a cell spacing from the center. Its contribution to the source is $D_w q_w$. With frozen convection and velocity relaxation $\alpha_u$, each predictor satisfies
+For either component $q=u,v$, use $x_q=x,y$ respectively. Approximate the integrated pressure force in (10) with the cell gradient and evaluate diffusion along the outward normal.
+
+$$
+\sum_f F_f q_f=\sum_f \mu A_f\left(\frac{\partial q}{\partial n}\right)_f
+-V\left(\frac{\partial p}{\partial x_q}\right)_P. \tag{13}
+$$
+
+### 2.1 Stencil and momentum coefficients
+
+For a row of cells ordered west, center, east, the centered first derivative at the center is
+
+$$
+\left(\frac{\partial q}{\partial x}\right)_P
+\approx \frac{1}{2\Delta x}
+\begin{bmatrix}-1&0&1\end{bmatrix}
+\begin{bmatrix}q_W\\q_P\\q_E\end{bmatrix}. \tag{14}
+$$
+
+The first and last cell gradients use $[-3,4,-1]/(2\Delta x)$ and $[1,-4,3]/(2\Delta x)$ respectively on three consecutive samples ordered by increasing x. The corresponding y formulas use $\Delta y$. The compact pressure gradient at the east face spans one spacing,
+
+$$
+\left(\frac{\partial p}{\partial x}\right)_e
+\approx \frac{1}{\Delta x}\begin{bmatrix}-1&1\end{bmatrix}
+\begin{bmatrix}p_P\\p_E\end{bmatrix}. \tag{15}
+$$
+
+Differencing two such face gradients yields the second derivative,
+
+$$
+\left(\frac{\partial^2 q}{\partial x^2}\right)_P
+\approx \frac{1}{\Delta x^2}\begin{bmatrix}1&-2&1\end{bmatrix}
+\begin{bmatrix}q_W\\q_P\\q_E\end{bmatrix}. \tag{16}
+$$
+
+Moving diffusion to the left of (13) gives positive diagonal entries. For an interior face shared with neighbor $N$ the diffusive conductance is
+
+$$
+D_f=\frac{\mu A_f}{\delta_{PN}}. \tag{17}
+$$
+
+At a wall the distance is half a cell spacing. The wall adds $D_w$ to the diagonal and $D_w q_w$ to the source.
+
+$$
+D_w=\frac{2\mu A_w}{\Delta n}. \tag{18}
+$$
+
+Using (11) with the outward sign for each cell, the first-order upwind and central neighbor coefficients are respectively
+
+$$
+a_N^{UD}=D_f+\max(-F_f,0). \tag{19}
+$$
+
+$$
+a_N^{CD}=D_f-\frac{F_f}{2}. \tag{20}
+$$
+
+Both schemes retain the net outflow in the main diagonal, even when the predictor has a continuity defect.
+
+$$
+a_P=\sum_{f\,\mathrm{internal}}(a_N+F_f)+\sum_w D_w. \tag{21}
+$$
+
+For pure interior diffusion, (17) and (21) give $a_P=2\mu(\Delta y/\Delta x+\Delta x/\Delta y)$. With north at the top the assembled cell stencil is
+
+$$
+\begin{bmatrix}
+0&-a_N&0\\
+-a_W&a_P&-a_E\\
+0&-a_S&0
+\end{bmatrix}. \tag{22}
+$$
+
+In (22) the subscript N denotes north. In neighbor sums it denotes any adjacent cell. Flattening with $k=i n_y+j$ places west, south, center, north and east on offsets $-n_y,-1,0,1,n_y$. For the integrated source define
+
+$$
+b_P^k=\sum_w D_w q_w-V\left(\frac{\partial p^k}{\partial x_q}\right)_P. \tag{23}
+$$
+
+Under-relaxation with factor $\alpha_u$ changes the predictor diagonal and adds the matching old-velocity term to preserve the fixed point,
 
 $$
 \frac{a_P}{\alpha_u}q_P^* - \sum_N a_N q_N^*
-=\sum_w D_w q_w - V(\nabla p^k)_{q,P}
-+\frac{1-\alpha_u}{\alpha_u}a_P q_P^k.
+=b_P^k+\frac{1-\alpha_u}{\alpha_u}a_P q_P^k. \tag{24}
 $$
 
-The two components share a sparse five-point operator. Cell gradients use centered differences internally and second-order one-sided differences at the edges.
+Both velocities use the same matrix (22). The deferred schemes below add their explicit flux correction to (23) before solving (24).
 
-### 2.2 Momentum interpolation and pressure correction
+### 2.2 Convective transport and reconstruction
+
+The momentum equations transport two scalars, $q=u$ and $q=v$, with a common face mass flux. On a face oriented in the positive coordinate direction let $F$ denote the signed integrated mass flow. For $F>0$ the left cell supplies the upstream state. For $F<0$ the right cell supplies it. Write $UU,U,D$ for the second upstream, upstream and downstream cells in the local flow direction. In this subsection the subscript $U$ identifies a cell. The standalone scalar $U$ remains the lid speed.
+
+$$
+a=q_U-q_{UU} \tag{25}
+$$
+
+$$
+b=q_D-q_U \tag{26}
+$$
+
+$$
+q_f=q_U+\delta q_f \tag{27}
+$$
+
+$$
+C_f=F q_f \tag{28}
+$$
+
+The increments have units of velocity. Reversing the flow reverses the stencil and both difference signs. The final multiplication retains the original signed flux. A face with zero mass flow contributes zero convective transport.
+
+#### First-order upwind and second-order central differencing
+
+Upwind sets $\delta q_f=0$. Central interpolation sets $\delta q_f=b/2$. To see how upwind changes the equation, write its flux in coordinate order with left and right states $q_L,q_R$,
+
+$$
+Fq_f^{UD}=\frac{F}{2}(q_L+q_R)-\frac{|F|}{2}(q_R-q_L) \tag{29}
+$$
+
+The second term acts like diffusion with conductance $|F|/2$. Central differencing removes this term. Its neighbor coefficient is $D_f-F_f/2$ for outward flux $F_f$. At a face Péclet number $|F_f|/D_f>2$ one adjacent cell loses a positive neighbor coefficient. Check for oscillations under these conditions.
+
+#### Linear upwind
+
+Taylor expansion from the upstream center to a face half a spacing $h$ away gives
+
+$$
+q_f=q_U+\frac{h}{2}\left(\frac{\partial q}{\partial s}\right)_U+O(h^2) \tag{30}
+$$
+
+$$
+\delta q_f=\frac{a+b}{4} \tag{31}
+$$
+
+Here $s$ increases downstream. The centered gradient uses $(q_D-q_{UU})/(2h)$. The reconstruction reproduces an affine profile exactly. At a local extremum the centered slope can extrapolate outside the adjacent cell range.
+
+#### MUSCL with Van Leer limiting
+
+MUSCL reconstructs a piecewise linear state in each cell. The Van Leer slope uses the harmonic mean of two like-signed slopes. Multiplying by the half-cell distance gives
+
+$$
+\delta q_f=\begin{cases}
+ab/(a+b), & ab>0,\\
+0, & ab\leq0.
+\end{cases} \tag{32}
+$$
+
+Equal differences recover $b/2$. A reversal or plateau returns the upstream value. This also avoids dividing by a zero downstream difference.
+
+#### QUICK
+
+Interpolate a parabola through point samples at $s/h=-1,0,1$ and evaluate it at $1/2$. The Lagrange basis gives
+
+$$
+q_f^{Q}=-\frac18q_{UU}+\frac68 q_U+\frac38 q_D \tag{33}
+$$
+
+$$
+\delta q_f^{Q}=\frac{a+3b}{8} \tag{34}
+$$
+
+The negative upstream weight in (33) permits overshoots. Third-order point interpolation for smooth samples alone does not establish third-order accuracy of the entire finite-volume solution. Diffusion, pressure gradients, wall closures and the interpretation of cell averages also affect the order.
+
+#### Limited QUICK
+
+This implementation limits the quadratic increment by both adjacent differences. For $ab>0$ it uses
+
+$$
+\delta q_f=\mathrm{sign}(b)\min\left(\left|\delta q_f^Q\right|,|a|,|b|\right) \tag{35}
+$$
+
+For $ab\leq0$ the increment vanishes. The face value lies between $q_U$ and $q_D$. For a smooth linear profile the bound leaves the quadratic interpolation unchanged.
+
+#### TVD with Superbee limiting
+
+For a nonzero downstream difference define the ratio $r=a/b$. The Superbee limiter is
+
+$$
+\phi(r)=\max\{0,\min(2r,1),\min(r,2)\} \tag{36}
+$$
+
+$$
+\delta q_f=\frac12 b\phi(r) \tag{37}
+$$
+
+The [face routines](cavity_core/convection.py) evaluate the equivalent signed minimum and maximum operations without dividing by $b$. The increment is zero on a plateau. Superbee can retain steeper slopes than Van Leer. The one-dimensional limiter bounds reconstructed states along each coordinate line. The full coupled two-dimensional iteration has no general TVD guarantee.
+
+#### Conservative deferred correction
+
+All five added reconstructions use the implicit upwind stencil. For a frozen advecting flow the high-order correction enters the momentum source at sweep $k$,
+
+$$
+\mathbf{A}_{UD}^k\mathbf{q}^{*}
+=\mathbf{b}^k-\left[\sum_f F_f^k\delta q_f^k\right]_P \tag{38}
+$$
+
+where the bracket denotes a vector of outward sums over all cells and $\mathbf{q}$ contains one component at all cell centers. Equation relaxation then adds the diagonal and source contributions of Eq. (24). One x-face correction is subtracted from its western cell source and added to its eastern neighbor. The y-face operation follows the same convention. Summing over the domain cancels every interior increment. Rebuilding the correction from the updated fields in the momentum residual measures the selected nonlinear equation.
+
+At a wall-adjacent interior face a missing upstream sample is supplied by $q_G=2q_w-q_P$, obtained by linear interpolation through the prescribed wall value. The wall itself carries zero convective flow. The lid contributes to horizontal momentum by diffusion. Its discontinuous junction with the side walls limits smooth-field accuracy estimates near the corners.
+
+### 2.3 Momentum interpolation and pressure correction
 
 For an interior face oriented from $P$ toward $N$, let the overbar denote arithmetic interpolation and $d_P=\alpha_u V/a_P$. The Rhie–Chow face predictor uses a compact pressure difference to couple alternating cell pressures to continuity,
 
 $$
-F_f^*=A_f\left[\overline{\mathbf{u}^*+d\nabla p^k}\cdot\mathbf{n}_f
--\bar d_f\frac{p_N^k-p_P^k}{\delta_{PN}}\right].
+F_f^*=\rho A_f\left[\overline{\mathbf{u}^*+d\nabla p^k}\cdot\mathbf{n}_f
+-\bar d_f\frac{p_N^k-p_P^k}{\delta_{PN}}\right] \tag{39}
 $$
 
-Substituting $F_f=F_f^*+c_f(p'_P-p'_N)$ into continuity yields
+Using the predicted flow from (39), substituting $F_f=F_f^*+c_f(p'_P-p'_N)$ into continuity yields
 
 $$
-\sum_N c_f(p'_P-p'_N)=-\sum_f F_f^*,\qquad c_f=\frac{A_f\bar d_f}{\delta_{PN}}.
+\sum_N c_f(p'_P-p'_N)=-\sum_f F_f^* \tag{40}
+$$
+
+$$
+c_f=\frac{\rho A_f\bar d_f}{\delta_{PN}} \tag{41}
 $$
 
 Prescribed wall fluxes receive zero correction. The CPU solver eliminates the first pressure unknown to impose $p'_{0,0}=0$. Both paths apply the same face coefficients and update the cells using
 
 $$
-\mathbf{u}^{k+1}=\mathbf{u}^*-d\nabla p',\qquad p^{k+1}=p^k+\alpha_p p'.
+\mathbf{u}^{k+1}=\mathbf{u}^*-d\nabla p' \tag{42}
 $$
 
-### 2.3 Iteration and stopping criteria
+$$
+p^{k+1}=p^k+\alpha_p p' \tag{43}
+$$
+
+For SIMPLEC, replace the correction mobility in (41) and (42) by the volume divided by the relaxed row sum. The predictor inside the overbar of (39) keeps its original diagonal mobility.
+
+$$
+d_P^{C}=\frac{V}{a_P/\alpha_u-\sum_N a_N}. \tag{44}
+$$
+
+Equation (40) has the stencil (22) with neighbor weights from (41) and the diagonal below. Impermeable walls add zero correction coefficients.
+
+$$
+a_P^{p'}=\sum_{f\,\mathrm{internal}}c_f. \tag{45}
+$$
+
+### 2.4 Iteration and stopping criteria
 
 Each sweep assembles momentum from the corrected fluxes, predicts velocity, interpolates face flow, solves continuity for the pressure increment and corrects fields. The solver rebuilds the unrelaxed equations at the updated state. With `residual = "normalized_rms"`, take the root mean square across cells for each momentum defect and predicted divergence. Divide each by its own largest RMS over the first five sweeps, following the [STAR-CCM+ startup normalization convention](https://community.sw.siemens.com/s/article/What-is-the-difference-between-normalized-and-un-normalized-residuals-Which-one-should-I-be-using). During startup use the running peak. A zero reference uses unity. Convergence checks begin at sweep five. A value of 1e-4 represents a four-decade reduction from that equation's reference.
 
-With `residual = "max"`, use maximum absolute momentum defects divided by cell volume and squared lid speed and maximum predicted flow imbalance divided by cell volume and lid speed. Both modes retain the maximum corrected cell divergence scaled by lid speed as a local conservation check. All four must fall below tolerance. The iteration count measures nonlinear convergence. Physical time integration lies outside this steady formulation.
+With `residual = "max"`, use maximum absolute momentum defects divided by $\rho V U^2$ and maximum predicted flow imbalance divided by $\rho V U$. Both modes retain the maximum corrected cell divergence scaled by lid speed as a local conservation check. All four must fall below tolerance. The iteration count measures nonlinear convergence. Physical time integration lies outside this steady formulation.
 
 ## 3. Implementation and visualization
 
@@ -153,6 +429,22 @@ Open **results/solution.vtu** in ParaView, click Apply, press R and select Surfa
 The terminal and dated text log show settings, residuals, elapsed time and paths. history.csv records every iteration. u.csv gives the vertical centerline at x=0.5 and v.csv the horizontal centerline at y=0.5. Linear interpolation handles even meshes. Wall endpoints use prescribed velocities.
 
 ## 4. Numerical verification
+
+### Reconstruction comparison
+
+On 40 × 40 cells at Re 100 with SIMPLEC, velocity and pressure relaxation 0.7 and 0.3, normalized RMS tolerance 1e-6, 1200 maximum sweeps and CPU direct LU for both equations, all five reconstructions converged from rest. Maximum errors below use five interior Ghia stations per component and unit lid speed.
+
+| Scheme | Sweeps | Max u error | Max v error | Max corrected divergence |
+|---|---:|---:|---:|---:|
+| linear_upwind | 685 | 0.01103 | 0.00797 | 4.16e-15 |
+| muscl | 689 | 0.01141 | 0.00815 | 5.38e-15 |
+| quick | 688 | 0.01173 | 0.00771 | 5.33e-15 |
+| limited_quick | 689 | 0.01174 | 0.00777 | 4.60e-15 |
+| tvd | 693 | 0.01011 | 0.00747 | 5.12e-15 |
+
+These are single-grid comparisons. For observed order, use a smooth manufactured solution on successively doubled grids and evaluate the logarithm of successive error ratios divided by the logarithm of two. The lid discontinuity complicates order estimates from the cavity alone.
+
+### Reference upwind case
 
 The [tests](test_cavity.py) check rectangular indexing, pressure coupling, zero wall penetration, continuity, threaded momentum residuals and optional Metal pressure accuracy. The Re 100 regression samples five interior positions per profile against [Ghia, Ghia and Shin (1982), Tables I and II](https://doi.org/10.1016/0021-9991(82)90058-4).
 
