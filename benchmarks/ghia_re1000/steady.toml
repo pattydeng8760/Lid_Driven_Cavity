@@ -1,0 +1,35 @@
+[mesh]
+nx = 128
+ny = 128
+[fluid]
+density = 1.0 # kg/m^3
+dynamic_viscosity = 0.002 # Pa s
+[walls]
+lid_velocity = 2.0 # m/s
+[initial]
+u = 0.0
+v = 0.0
+p = 0.0
+
+[numerics]
+residual = "normalized_rms" # normalized_rms or max
+coupling = "simple" # simple, simplec or piso
+convection = "quick" # upwind, central, linear_upwind, muscl, quick, limited_quick, tvd
+velocity_relaxation = 0.7
+pressure_relaxation = 0.3
+tolerance = 1e-6
+max_iterations = 8000
+
+[output]
+gif = false # PISO snapshots only
+gif_fps = 20
+plots = false
+# reference = "reference.csv"
+directory = "reference/steady"
+interval = 20
+
+[compute]
+device = "cpu" # "gpu" for Metal pressure correction
+momentum = "bicgstab" # lu or bicgstab (build with make)
+pressure = "multigrid" # direct or multigrid for CPU
+cores = 2 # bicgstab supports 1 to 18 OpenMP threads on this Mac

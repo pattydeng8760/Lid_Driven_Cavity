@@ -3,6 +3,7 @@ from contextlib import contextmanager, ExitStack
 from tempfile import TemporaryDirectory
 from pathlib import Path
 import numpy as np
+from .post import magnitude_label, pressure_label
 
 
 @contextmanager
@@ -37,51 +38,49 @@ def animation(runner):
     y = (np.arange(m.ny)+.5)*m.dy
     i = slice(None,None,max(1,m.nx//22))
     j = slice(None,None,max(1,m.ny//22))
-    count = 0
-
-    # Reuse a single canvas and stream each frame directly to its own file.
-    fig = Figure(figsize=(7,6),dpi=110)
-    canvas = FigureCanvasAgg(fig)
-    fig.subplots_adjust(top=.86)
+    # Cache only cell data on disk so every frame uses the same physical scale.
     with TemporaryDirectory(dir=folder) as work:
+        frames = []
+        speed_limit = pressure_limit = 0.0
+
+        def snapshot(step, time_s):
+            """Record dimensionless fields and update extrema across saved steps."""
+            nonlocal speed_limit, pressure_limit
+            u = runner.fields.u.T / runner.lid
+            v = runner.fields.v.T / runner.lid
+            pressure = runner.fields.p.T / (runner.rho * runner.lid**2)
+            speed_limit = max(speed_limit, np.hypot(u, v).max())
+            pressure_limit = max(pressure_limit, np.abs(pressure).max())
+            path = Path(work)/f'{len(frames)}.npy'
+            np.save(path, [u, v, pressure])
+            frames.append((step, time_s, path))
+
+        yield snapshot
+        if not frames:
+            return
+        speed_limit = speed_limit or 1.0
+        pressure_limit = pressure_limit or 1.0
+        fig = Figure(figsize=(7,6),dpi=110)
+        canvas = FigureCanvasAgg(fig)
+        fig.subplots_adjust(top=.86)
         paths = [Path(work)/f'{name}.gif' for name in names]
         with ExitStack() as stack:
             streams = [stack.enter_context(path.open('wb')) for path in paths]
-
-            def snapshot(step,time_s):
-                """
-                Render velocity, instantaneous streamlines and gauge pressure.
-
-                Parameters:
-                -----------
-                step : int
-                    Accepted physical step index.
-                time_s : float
-                    Physical time in seconds at the end of this step.
-
-                Returns:
-                --------
-                None. Adds one frame per open animation from (nx, ny) fields.
-                """
-                nonlocal count
-                # Convert solver [x,y] to plotting [y,x] and scale by lid speed.
-                u = runner.fields.u.T/runner.lid
-                v = runner.fields.v.T/runner.lid
-                speed = np.hypot(u,v)
-                pressure = runner.fields.p.T/(runner.rho*runner.lid**2)
-                bound = max(abs(pressure).max(),1e-12)
-
+            for count, (step, time_s, path) in enumerate(frames):
+                u, v, pressure = np.load(path)
+                path.unlink()
+                speed = np.hypot(u, v)
                 for name,stream in zip(names,streams):
                     fig.clear()
                     ax = fig.subplots()
-                    ax.set(xlabel='x/L',ylabel='y/L',aspect='equal')
-                    ax.set_title(f'{name.capitalize()}    Re = {runner.re:g}\n'
-                                 f'Step {step} / {runner.case["time"]["steps"]}     t = {time_s:.10g} s')
+                    ax.set(xlabel='$x/L$',ylabel='$y/L$',aspect='equal')
+                    ax.set_title(f'{name.capitalize()}    $\\mathrm{{Re}} = {runner.re:g}$\n'
+                                 f'Step {step} / {runner.case["time"]["steps"]}     $t = {time_s:.10g}\\,\\mathrm{{s}}$')
                     # Anchor the diverging pressure palette at gauge zero.
                     if name == 'pressure':
-                        values, low, high, cmap, label = pressure,-bound,bound,'RdBu_r','p/(ρU²)'
+                        values, low, high, cmap, label = pressure,-pressure_limit,pressure_limit,'RdBu_r',pressure_label
                     else:
-                        values, low, high, cmap, label = speed,0,1,'viridis','Speed / U'
+                        values, low, high, cmap, label = speed,0,speed_limit,'viridis',magnitude_label
                     field = ax.imshow(values,extent=(0,1,0,1),origin='lower',
                                       interpolation='nearest',vmin=low,vmax=high,cmap=cmap)
                     fig.colorbar(field,ax=ax,label=label)
@@ -97,12 +96,9 @@ def animation(runner):
                         header,_ = GifImagePlugin.getheader(frame,info=dict(loop=0))
                         stream.writelines(header)
                     stream.writelines(GifImagePlugin.getdata(frame,duration=delay,include_color_table=count>0))
-                count += 1
-
-            yield snapshot
             for stream in streams:
                 stream.write(b';')  # GIF trailer
         # Publish only after all three encoders have finished successfully.
         for path in paths:
             path.replace(folder/path.name)
-            runner.log.info('----> Saved %d frames at %g fps to %s',count,1000/delay,folder/path.name)
+            runner.log.info('----> Saved %d frames at %g fps to %s',len(frames),1000/delay,folder/path.name)

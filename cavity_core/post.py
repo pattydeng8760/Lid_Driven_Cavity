@@ -3,6 +3,38 @@ import numpy as np
 from .output import profiles
 
 
+# Matplotlib MathText renders LaTeX expressions on headless hosts.
+magnitude_label = r'$|\mathbf{U}|/U_{\mathrm{lid}}$'
+pressure_label = r'$p/(\rho U_{\mathrm{lid}}^2)$'
+
+
+def plot_residuals(directory):
+    """Plot predictor continuity and both momentum defects from solver history."""
+    from matplotlib.figure import Figure
+
+    history = np.genfromtxt(directory/'history.csv', delimiter=',', names=True, ndmin=1)
+    transient = 'step' in history.dtype.names
+    if transient:
+        axis = 'step'
+        columns = ('predicted_div', 'u_residual', 'v_residual')
+    else:
+        axis = 'iteration'
+        columns = ('predicted_div', 'u', 'v')
+    if 'predicted_div' not in history.dtype.names:
+        raise ValueError('Pre-correction continuity requires a new PISO history')
+
+    fig = Figure(figsize=(8, 4.8), layout='constrained')
+    ax = fig.subplots()
+    labels = ['Continuity (before correction)', r'$u$-momentum', r'$v$-momentum']
+    for column, label in zip(columns, labels):
+        values = history[column]
+        ax.semilogy(history[axis], np.ma.masked_less_equal(values, 0), label=label, lw=1.5)
+    ax.set(xlabel=r'Physical step $n$' if transient else r'Iteration $k$', ylabel=r'Residual $R$')
+    ax.grid(alpha=.25, which='both')
+    ax.legend()
+    fig.savefig(directory/'residuals.png', dpi=180)
+
+
 def reference_profiles(re, path=None):
     """
     Read nondimensional vertical u and horizontal v comparison data.
@@ -79,14 +111,14 @@ def plot_case(directory, m, f, lid, re, reference, converged, rho=1.0, time_s=No
     v = np.pad(f.v.T/lid,1)
     u[-1,1:-1] = 1  # Side walls own the two display corners
     speed = np.hypot(u,v)
-    title = f'Re = {re:g}' + ('' if converged else ' (unconverged)')
+    title = rf'$\mathrm{{Re}} = {re:g}$' + ('' if converged else ' (unconverged)')
 
     # Keep pressure on the native cell centers and scale by the inertial pressure scale.
     if time_s is not None:
-        title += f', t = {time_s:g} s'
-    for name, values, label in [('pressure',f.p.T/(rho*lid**2),'p/(ρU²)'),('u',u,'u/U'),
-                                ('v',v,'v/U'),('streamlines',speed,'Speed/U'),
-                                ('vectors',speed,'Speed/U')]:
+        title += rf', $t = {time_s:g}\,\mathrm{{s}}$'
+    for name, values, label in [('pressure',f.p.T/(rho*lid**2),pressure_label),('u',u,r'$u/U_{\mathrm{lid}}$'),
+                                ('v',v,r'$v/U_{\mathrm{lid}}$'),('streamlines',speed,magnitude_label),
+                                ('vectors',speed,magnitude_label)]:
         fig = Figure(figsize=(6,5),layout='constrained')
         FigureCanvasAgg(fig)
         ax = fig.subplots()
@@ -105,7 +137,7 @@ def plot_case(directory, m, f, lid, re, reference, converged, rho=1.0, time_s=No
             i = slice(1,-1,max(1,m.nx//24))
             j = slice(1,-1,max(1,m.ny//24))
             ax.quiver(x[i],y[j],u[j,i],v[j,i],color='white',scale=12)
-        ax.set(xlabel='x/L',ylabel='y/L',aspect='equal',title=f'{name.capitalize()}   {title}')
+        ax.set(xlabel='$x/L$',ylabel='$y/L$',aspect='equal',title=f'{label if name in ("u","v") else name.capitalize()}   {title}')
         fig.savefig(directory/f'{name}.png',dpi=180)
 
     # Compare profiles at the physical sample locations with the same lid scaling.
@@ -119,7 +151,8 @@ def plot_case(directory, m, f, lid, re, reference, converged, rho=1.0, time_s=No
             sampled = np.interp(locations,position,velocity/lid)
             ax.scatter(locations,measured,facecolors='none',edgecolors='red',label='Reference')
             rows.extend((key,z,q,r,q-r) for z,q,r in zip(locations,sampled,measured))
-        ax.set(xlabel=f'{coord}/L',ylabel=f'{key}/U',title='x/L = 0.5' if key=='u' else 'y/L = 0.5')
+        ax.set(xlabel=f'${coord}/L$', ylabel=rf'${key}/U_{{\mathrm{{lid}}}}$',
+               title='$x/L = 0.5$' if key=='u' else '$y/L = 0.5$')
         ax.legend()
         ax.grid(alpha=.25)
     fig.suptitle(title)

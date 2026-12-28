@@ -140,7 +140,7 @@ def stage(m, f, base, forcing, duration, theta, case, pool):
 
     Returns:
     --------
-    int and ndarray (2,), predictor count and scaled maximum u and v defects.
+    Predictor count, scaled momentum defects and continuity before the first correction of the final outer sweep.
     Updates the stage fields and shared mass flows in place.
     """
     controls = case['time']
@@ -193,7 +193,9 @@ def stage(m, f, base, forcing, duration, theta, case, pool):
             du,dv = increment.T.reshape(2,*m.shape)
             f.fx[1:-1] += rho*m.dy*average(du,0)
             f.fy[:,1:-1] += rho*m.dx*average(dv,1)
-            dp,_ = project_fluxes(m,f,x,y,device)
+            dp,rhs = project_fluxes(m,f,x,y,device)
+            if correction == 0:
+                predicted_div = abs(rhs).max()/(rho*m.volume*lid)
             f.p += dp
             delta = increment if correction else np.zeros_like(increment)
             delta = delta - m.volume*np.column_stack([g.ravel() for g in gradient(dp,m)])/diagonal[:,None]
@@ -218,7 +220,7 @@ def stage(m, f, base, forcing, duration, theta, case, pool):
         # Face transport must also settle before accepting an implicit step.
         change = max(abs(f.fx-previous_x).max()/m.dy,abs(f.fy-previous_y).max()/m.dx)/(rho*lid)
         if not theta or max(*residuals,change) < controls['inner_tolerance']:
-            return outer, residuals
+            return outer, residuals, predicted_div
     raise RuntimeError('PISO momentum defect above inner_tolerance. Reduce dt or increase max_outer.')
 
 
@@ -259,7 +261,7 @@ def advance(runner):
                              cores=compute.get('cores',1) if compute.get('momentum','lu')=='lu' else 1)) as pool, \
             (run_dir/'history.csv').open('w',buffering=1) as stream:
         writer = csv.writer(stream)
-        writer.writerow(['step','time_s','cfl','outer','max_divergence','kinetic_energy','u_residual','v_residual','continuity','step_wall_s','run_wall_s'])
+        writer.writerow(['step','time_s','cfl','outer','max_divergence','kinetic_energy','u_residual','v_residual','continuity','predicted_div','step_wall_s','run_wall_s'])
         for step in range(1,options['steps']+1):
             start = perf_counter()
             check_cfl(m,f,rho,mu,lid,options)
@@ -281,7 +283,7 @@ def advance(runner):
                 force = np.zeros_like(base[0]) if theta == 1 else .5*force
 
             # Only publish finite, mass-conserving states that pass the CFL guard.
-            outer, residuals = stage(m,f,base,force,dt,theta,case,pool)
+            outer, residuals, predicted_div = stage(m,f,base,force,dt,theta,case,pool)
             cfl = check_cfl(m,f,rho,mu,lid,options)
             divergence = abs(balance(f.fx,f.fy)).max()/(rho*m.volume)
             continuity = divergence/lid  # Unit cavity width [m]
@@ -300,7 +302,7 @@ def advance(runner):
             end = perf_counter()
             step_wall_s = end-start
             run_wall_s = end-run_start
-            writer.writerow([step,step*dt,cfl,outer,divergence,energy,*residuals,continuity,step_wall_s,run_wall_s])
+            writer.writerow([step,step*dt,cfl,outer,divergence,energy,*residuals,continuity,predicted_div,step_wall_s,run_wall_s])
             runner.log.info(
                 '\n%s\nTime step %d / %d\n'
                 '    Current physical time    = %.10g s / %.10g s\n'

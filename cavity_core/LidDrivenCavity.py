@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 import numpy as np
 from .validation import validate
-from .post import reference_profiles, plot_case
+from .post import reference_profiles, plot_case, plot_residuals
 from .grid import Mesh, Fields
 from .simple import solve
 from .time_stepping import advance, check_cfl
@@ -215,6 +215,7 @@ class LidDrivenCavity:
                 self.log.info('----> Transient centerlines at t=%g s', self.case['time']['steps']*self.case['time']['dt'])
             elif not self.reference:
                 self.log.info('----> No reference at Re=%g. Plotting computed profiles only.', self.re)
+            plot_residuals(self.directory)
             plot_case(self.directory,self.mesh,self.fields,self.lid,self.re,
                       self.reference,self.converged,self.rho,
                       self.case['time']['steps']*self.case['time']['dt'] if self.transient else None)
